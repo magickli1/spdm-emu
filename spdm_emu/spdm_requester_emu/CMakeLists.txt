@@ -26,12 +26,20 @@ set(src_spdm_requester_emu
     spdm_requester_tcp.c
     spdm_requester_emu.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/spdm_emu.c
+    ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/spdm_measurement.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/command.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/key.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/nv_storage.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/pcap.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/support.c
 )
+
+# TPM2_Quote evidence verification (MEASUREMENTS.OpaqueData).
+if (LIBSPDM_TPM_SUPPORT)
+    list(APPEND src_spdm_requester_emu
+        ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/tpm_quote_verify.c
+    )
+endif()
 
 # Linux kernel AF_MCTP socket transport is Linux-specific; only build it there.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
