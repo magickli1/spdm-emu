@@ -1,0 +1,154 @@
+/**
+ *  Copyright Notice:
+ *  Copyright 2026 DMTF. All rights reserved.
+ *  License: BSD 3-Clause License. For full text see link: https://github.com/DMTF/spdm-emu/blob/main/LICENSE.md
+ **/
+
+/* Seed the verifier cache as if GET_CERTIFICATE had succeeded. Stub only the final Quote check. */
+#define libspdm_tpm_verify_quote_measurement_record test_verify_quote_measurement_record
+#include "tpm_quote_verify.c"
+#undef libspdm_tpm_verify_quote_measurement_record
+
+#include <stdio.h>
+
+spdm_tpm_cn_serial_policy_t m_spdm_tpm_cn_serial_policy;
+bool m_spdm_tpm_require_quote;
+bool m_verbose;
+
+static unsigned int m_quote_checks;
+
+bool test_verify_quote_measurement_record(
+    const void *pub_key_context, const void *quote_buffer, size_t quote_buffer_size,
+    const uint8_t *expected_nonce, size_t expected_nonce_size, uint32_t measurement_hash_algo,
+    const uint8_t *pcr_measurement_indices, size_t pcr_count, const void *measurement_record,
+    size_t measurement_record_length)
+{
+    m_quote_checks++;
+    return true;
+}
+
+static bool cache_peer_identity(libspdm_context_t *context, uint8_t slot, bool restricted)
+{
+    spdm_tpm_peer_identity_t *identity = &m_spdm_tpm_peer_identity[slot];
+    const uint32_t hash_algo = context->connection_info.algorithm.base_hash_algo;
+
+#if LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    context->connection_info.peer_used_cert_chain[slot].buffer_size = 1;
+    context->connection_info.peer_used_cert_chain[slot].buffer[0] = slot;
+#else
+    context->connection_info.peer_used_cert_chain[slot].buffer_hash_size =
+        libspdm_get_hash_size(hash_algo);
+    context->connection_info.peer_used_cert_chain[slot].buffer_hash[0] = slot;
+#endif
+    identity->valid = true;
+    identity->hw_module_name[0] = 1;
+    identity->hw_module_name_size = 1;
+    identity->policy_flags = restricted ? LIBSPDM_TPM_CERT_POLICY_RESTRICTED : 0;
+    return spdm_get_used_cert_chain_hash(context, slot, hash_algo, identity->chain_hash,
+                                         &identity->chain_hash_size);
+}
+
+int main(void)
+{
+    static libspdm_context_t context;
+    const uint8_t iak_slot = SPDM_TPM_IAK_CERT_SLOT_ID;
+    spdm_tpm_peer_identity_t *iak = &m_spdm_tpm_peer_identity[iak_slot];
+    uint8_t record[sizeof(spdm_measurement_block_dmtf_t) + 32] = {0};
+    uint8_t nonce[SPDM_NONCE_SIZE] = {0};
+    /* The real opaque codec wraps this placeholder for the stubbed TPM verification. */
+    const uint8_t quote[] = {0, 1, 0, 0};
+    uint8_t opaque[SPDM_MAX_OPAQUE_DATA_SIZE];
+    size_t opaque_size = sizeof(opaque);
+    bool quote_verified;
+    libspdm_return_t status;
+
+    context.connection_info.version = SPDM_MESSAGE_VERSION_13 << SPDM_VERSION_NUMBER_SHIFT_BIT;
+    context.connection_info.multi_key_conn_rsp = true;
+    context.connection_info.algorithm.other_params_support = SPDM_ALGORITHMS_OPAQUE_DATA_FORMAT_1;
+    context.connection_info.algorithm.base_hash_algo =
+        SPDM_ALGORITHMS_BASE_HASH_ALGO_TPM_ALG_SHA_256;
+    context.connection_info.algorithm.measurement_hash_algo =
+        SPDM_ALGORITHMS_MEASUREMENT_HASH_ALGO_TPM_ALG_SHA_256;
+    context.connection_info.peer_provisioned_slot_mask = (uint8_t)(1u << iak_slot);
+    context.connection_info.peer_cert_info[iak_slot] =
+        SPDM_CERTIFICATE_INFO_CERT_MODEL_GENERIC_CERT;
+    context.connection_info.peer_key_usage_bit_mask[iak_slot] =
+        SPDM_KEY_USAGE_BIT_MASK_STANDARDS_KEY_USE;
+    record[0] = 1;
+    record[1] = SPDM_MEASUREMENT_SPECIFICATION_DMTF;
+    libspdm_write_uint16(record + 2,
+                         sizeof(record) - sizeof(spdm_measurement_block_common_header_t));
+    record[4] = SPDM_MEASUREMENT_BLOCK_MEASUREMENT_TYPE_HASH_EXTEND_MEASUREMENT;
+    libspdm_write_uint16(record + 5, 32);
+
+    status = spdm_tpm_verify_signed_measurement(&context, NULL, 0, record, sizeof(record),
+                                                nonce, NULL, 0, &quote_verified);
+    if ((status != LIBSPDM_STATUS_INVALID_STATE_PEER) || quote_verified || (m_quote_checks != 0)) {
+        fprintf(stderr, "Signed PCR without a required TPM Quote was not rejected\n");
+        return EXIT_FAILURE;
+    }
+
+    spdm_tpm_peer_identity_bind_context(&context);
+    if (!cache_peer_identity(&context, 0, false) || !cache_peer_identity(&context, iak_slot,
+                                                                         true) ||
+        !libspdm_tpm_quote_opaque_encode(iak_slot, quote, sizeof(quote), opaque, &opaque_size)) {
+        fprintf(stderr, "Could not initialize the TPM Quote policy fixture\n");
+        return EXIT_FAILURE;
+    }
+    /* The stub only observes whether the verifier reached the cryptographic check. */
+    iak->public_key = iak;
+    status = spdm_tpm_verify_signed_measurement(&context, NULL, 0, record, sizeof(record),
+                                                nonce, opaque, opaque_size, &quote_verified);
+    if ((status != LIBSPDM_STATUS_SUCCESS) || !quote_verified || (m_quote_checks != 1)) {
+        fprintf(stderr, "Matching device identities did not reach Quote verification\n");
+        return EXIT_FAILURE;
+    }
+
+    iak->hw_module_name[0] = 2;
+    status = spdm_tpm_verify_signed_measurement(&context, NULL, 0, record, sizeof(record),
+                                                nonce, opaque, opaque_size, &quote_verified);
+    if ((status != LIBSPDM_STATUS_INVALID_STATE_PEER) || quote_verified || (m_quote_checks != 1)) {
+        fprintf(stderr, "TPM Quote from a different device identity was not rejected\n");
+        return EXIT_FAILURE;
+    }
+    iak->hw_module_name[0] = 1;
+
+    /* A new signing slot chain must drop the cached identity instead of failing forever.
+     * The zeroed context cannot send GET_CERTIFICATE, so the refetch itself fails here. */
+#if LIBSPDM_RECORD_TRANSCRIPT_DATA_SUPPORT
+    context.connection_info.peer_used_cert_chain[0].buffer[0] ^= 0xFF;
+#else
+    context.connection_info.peer_used_cert_chain[0].buffer_hash[0] ^= 0xFF;
+#endif
+    status = spdm_tpm_verify_signed_measurement(&context, NULL, 0, record, sizeof(record),
+                                                nonce, opaque, opaque_size, &quote_verified);
+    if ((status != LIBSPDM_STATUS_INVALID_STATE_PEER) || quote_verified ||
+        m_spdm_tpm_peer_identity[0].valid) {
+        fprintf(stderr, "Stale signing slot identity was not cleared after a chain change\n");
+        return EXIT_FAILURE;
+    }
+
+    /* A slot mask without the IAK bit may be stale: GET_DIGESTS must be attempted. */
+    context.connection_info.capability.flags |= SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CERT_CAP;
+    context.connection_info.peer_provisioned_slot_mask = 0x13;
+    if (spdm_tpm_discover_peer_slots(&context, NULL) == LIBSPDM_STATUS_SUCCESS) {
+        fprintf(stderr, "Slot mask without the IAK slot skipped the DIGESTS refresh\n");
+        return EXIT_FAILURE;
+    }
+
+    /* With the local policy, a peer that hides its IAK slot cannot waive the Quote. */
+    status = spdm_tpm_verify_signed_measurement(&context, NULL, 0, record, sizeof(record),
+                                                nonce, NULL, 0, &quote_verified);
+    if (status != LIBSPDM_STATUS_SUCCESS) {
+        fprintf(stderr, "Peer outside the Quote profile was rejected without local policy\n");
+        return EXIT_FAILURE;
+    }
+    m_spdm_tpm_require_quote = true;
+    status = spdm_tpm_verify_signed_measurement(&context, NULL, 0, record, sizeof(record),
+                                                nonce, NULL, 0, &quote_verified);
+    if ((status != LIBSPDM_STATUS_INVALID_STATE_PEER) || quote_verified) {
+        fprintf(stderr, "--tpm_require_quote accepted a signed PCR without a Quote\n");
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}

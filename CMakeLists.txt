@@ -170,6 +170,44 @@ if (LIBSPDM_TPM_SUPPORT)
     endif ()
     message(STATUS "crypt_ext tpm supported enabled")
     add_definitions(-DLIBSPDM_TPM_SUPPORT=1)
+    if (DEVICE STREQUAL "tpm")
+        add_definitions(-DSPDM_EMU_USE_TPM_DEVICE=1)
+    endif ()
+    # Match the TCG DevID key and certificate indices provisioned by script/setup-tpm.sh.
+    set(LIBSPDM_TPM_RESPONDER_HANDLES "0x81020000;0x81020000;0x81020000" CACHE STRING
+        "Semicolon-separated list of TPM Responder Handle Strings")
+    set(LIBSPDM_TPM_RESPONDER_CERTCHAINS "0x01C90200;0x01C90200;0x01C90200" CACHE STRING
+        "Semicolon-separated list of TPM Responder Certificate Chain NV Indices")
+    # One IAK slot value for the libspdm TPM backend (keys.h), the responder and the requester.
+    set(LIBSPDM_TPM_IAK_SLOT_ID "5" CACHE STRING "SPDM slot ID of the TPM IAK certificate chain")
+    # Also checked by the libspdm TPM device library; repeat here for requester-only builds.
+    # Slot 0 is the default signing slot and uint8_t slot masks only hold slots 0..7.
+    if(NOT LIBSPDM_TPM_IAK_SLOT_ID MATCHES "^[1-7]$")
+        message(FATAL_ERROR
+            "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} is invalid. Valid IAK slot IDs are 1..7")
+    endif()
+    if(DEFINED LIBSPDM_TPM_RESPONDER_SLOT_IDS AND
+       ";${LIBSPDM_TPM_RESPONDER_SLOT_IDS};" MATCHES ";${LIBSPDM_TPM_IAK_SLOT_ID};")
+        message(FATAL_ERROR
+            "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} must not be an SPDM signing slot "
+            "(LIBSPDM_TPM_RESPONDER_SLOT_IDS)")
+    endif()
+    add_definitions(-DLIBSPDM_TPM_IAK_SLOT_ID=${LIBSPDM_TPM_IAK_SLOT_ID})
+    # Distinct handles => distinct SPDM auth KeyPairIDs. IAK is Quote-only and not counted.
+    # Default stays one shared IDevID (slots 0/1/4). For MULTI_KEY/Quote, map the second
+    # provisioned identity key to slot 4, e.g.
+    # -DLIBSPDM_TPM_RESPONDER_HANDLES="0x81020000;0x81020000;0x81020002"
+    # -DLIBSPDM_TPM_RESPONDER_CERTCHAINS="0x01C90200;0x01C90200;0x01C90210"
+    set(_SPDM_EMU_TPM_RESPONDER_AUTH_HANDLES "${LIBSPDM_TPM_RESPONDER_HANDLES}")
+    list(REMOVE_DUPLICATES _SPDM_EMU_TPM_RESPONDER_AUTH_HANDLES)
+    list(LENGTH _SPDM_EMU_TPM_RESPONDER_AUTH_HANDLES LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT)
+    add_definitions(-DLIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT=${LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT})
+    if(LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT LESS 2)
+        message(STATUS
+            "TPM responder has ${LIBSPDM_TPM_RESPONDER_AUTH_KEY_COUNT} distinct auth handle(s); "
+            "default single-key build OK. MULTI_KEY/Quote need >= 2 at runtime "
+            "(map second identity to slot 4 for Quote CI)")
+    endif()
 endif()
 
 if(ENABLE_BINARY_BUILD STREQUAL "1")

@@ -5,6 +5,9 @@
  **/
 
 #include "spdm_responder_emu.h"
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+#include "library/spdm_tpm_quote_opaque.h"
+#endif
 
 void *m_spdm_context;
 #if LIBSPDM_FIPS_MODE
@@ -108,6 +111,85 @@ libspdm_return_t spdm_device_receive_message(void *spdm_context,
 
     return LIBSPDM_STATUS_SUCCESS;
 }
+
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+static const uint8_t m_tpm_responder_slots[] = {0, 1, 2, 3, 4, 5, 6, 7};
+static void *m_tpm_cert_chains[SPDM_MAX_SLOT_COUNT];
+
+static bool spdm_tpm_has_two_certified_keys(uint32_t hash_algo, uint32_t asym_algo)
+{
+    uint8_t primary_id = 0;
+
+    if (libspdm_tpm_responder_auth_key_count(hash_algo, asym_algo) < 2) {
+        return false;
+    }
+    for (size_t index = 0; index < LIBSPDM_ARRAY_SIZE(m_tpm_responder_slots); index++) {
+        uint8_t slot = m_tpm_responder_slots[index];
+        uint8_t id = 0;
+        void *chain = NULL;
+        size_t chain_size = 0;
+        bool loaded;
+
+        if (slot == LIBSPDM_TPM_IAK_SLOT_ID) {
+            continue;
+        }
+        if ((slot == 0) && ((m_use_responder_capability_flags &
+                             SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_ALIAS_CERT_CAP) != 0)) {
+            loaded = libspdm_read_responder_public_certificate_chain_alias_cert(
+                hash_algo, asym_algo, &chain, &chain_size, NULL, NULL);
+        } else {
+            loaded = libspdm_read_responder_public_certificate_chain_per_slot(
+                slot, hash_algo, asym_algo, &chain, &chain_size, NULL, NULL);
+        }
+        if (loaded) {
+            id = libspdm_tpm_get_certified_responder_key_pair_id(slot, hash_algo, asym_algo,
+                                                                 chain, chain_size);
+        }
+        free(chain);
+        if (slot == 0) {
+            if (id == 0) {
+                return false;
+            }
+            primary_id = id;
+        } else if ((id != 0) && (id != primary_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* BaseAsymAlgo and BaseHashAlgo negotiate independently. Keep a scheme only
+ * when two keys have valid certificate paths for every offered hash. */
+static uint32_t spdm_tpm_multi_key_asym_mask(void *spdm_context)
+{
+    uint32_t mask = 0;
+
+    (void)spdm_context;
+    if ((m_use_slot_id == 0xFF) || (m_support_hash_algo == 0)) {
+        return 0;
+    }
+
+    for (uint32_t asym = 1; asym != 0; asym <<= 1) {
+        if ((m_support_asym_algo & asym) == 0) {
+            continue;
+        }
+        uint32_t hashes = m_support_hash_algo;
+
+        while (hashes != 0) {
+            uint32_t hash = hashes & (0u - hashes);
+
+            if (!spdm_tpm_has_two_certified_keys(hash, asym)) {
+                break;
+            }
+            hashes &= ~hash;
+        }
+        if (hashes == 0) {
+            mask |= asym;
+        }
+    }
+    return mask;
+}
+#endif
 
 void *spdm_server_init(void)
 {
@@ -289,6 +371,16 @@ void *spdm_server_init(void)
     data8 = m_use_ct_exponent;
     libspdm_set_data(spdm_context, LIBSPDM_DATA_CAPABILITY_CT_EXPONENT,
                      &parameter, &data8, sizeof(data8));
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+    /* Offer MULTI_KEY_CAP only when every configured signing algorithm has two certified
+     * identity keys, so that any negotiated algorithm can serve a multi-key connection. */
+    if (((m_use_responder_capability_flags &
+          SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP) != 0) &&
+        ((m_support_asym_algo == 0) ||
+         (spdm_tpm_multi_key_asym_mask(spdm_context) != m_support_asym_algo))) {
+        m_use_responder_capability_flags &= ~SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP;
+    }
+#endif
     data32 = m_use_responder_capability_flags;
     libspdm_set_data(spdm_context, LIBSPDM_DATA_CAPABILITY_FLAGS, &parameter,
                      &data32, sizeof(data32));
@@ -306,6 +398,10 @@ void *spdm_server_init(void)
     libspdm_set_data(spdm_context, LIBSPDM_DATA_BASE_HASH_ALGO, &parameter,
                      &data32, sizeof(data32));
     data32 = m_support_pqc_asym_algo;
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+    /* The TPM device holds no PQC keys; never negotiate a PQC responder algorithm. */
+    data32 = 0;
+#endif
     libspdm_set_data(spdm_context, LIBSPDM_DATA_PQC_ASYM_ALGO, &parameter,
                      &data32, sizeof(data32));
     data16 = m_support_dhe_algo;
@@ -362,11 +458,11 @@ void *spdm_server_init(void)
 
 #if LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP && \
     LIBSPDM_ENABLE_CAPABILITY_SET_KEY_PAIR_INFO_CAP
-/* For each of the populated slots 0, 1 and 4: the key pair the slot was removed from
- * because its chain did not load in the current connection, and the AssocCertSlotMask
- * left to that key pair; KeyPairID 0 if none. */
-static uint8_t m_slot_removed_key_pair_id[3];
-static uint8_t m_slot_removed_assoc_cert_slot_mask[3];
+/* For each responder slot: the key pair the slot was removed from because its chain
+ * did not load in the current connection, and the AssocCertSlotMask left to that key
+ * pair; KeyPairID 0 if none. */
+static uint8_t m_slot_removed_key_pair_id[SPDM_MAX_SLOT_COUNT];
+static uint8_t m_slot_removed_assoc_cert_slot_mask[SPDM_MAX_SLOT_COUNT];
 
 /* Read the AssocCertSlotMask of a key pair; false if the key pair has no algorithm. */
 static bool spdm_server_read_assoc_cert_slot_mask(void *spdm_context, uint8_t key_pair_id,
@@ -405,6 +501,138 @@ static bool spdm_server_write_assoc_cert_slot_mask(void *spdm_context, uint8_t k
 }
 #endif
 
+void spdm_server_deinit(void)
+{
+    libspdm_deinit_context(m_spdm_context);
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+    for (size_t slot = 0; slot < SPDM_MAX_SLOT_COUNT; slot++) {
+        free(m_tpm_cert_chains[slot]);
+        m_tpm_cert_chains[slot] = NULL;
+    }
+#endif
+    free(m_spdm_context);
+    free(m_scratch_buffer);
+}
+
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+static libspdm_return_t spdm_replace_tpm_cert_chain(
+    void *spdm_context, const libspdm_data_parameter_t *parameter,
+    void *chain, size_t chain_size)
+{
+    libspdm_return_t status;
+    uint8_t slot_id;
+
+    status = libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_PUBLIC_CERT_CHAIN,
+                              parameter, chain, chain_size);
+    if (!LIBSPDM_STATUS_IS_ERROR(status)) {
+        /* libspdm borrows the chain until the slot is replaced or cleared. */
+        slot_id = parameter->additional_data[0];
+        free(m_tpm_cert_chains[slot_id]);
+        m_tpm_cert_chains[slot_id] = chain;
+    }
+    return status;
+}
+
+/**
+ * Provision the TPM IAK certificate chain on its dedicated slot.
+ *
+ * The IAK is a restricted TPM signing key: it signs TPM2_Quote evidence carried in
+ * MEASUREMENTS.OpaqueData and never an SPDM transcript. The IAK slot is not in
+ * LIBSPDM_TPM_RESPONDER_SLOT_IDS, so sign.c never resolves it to the IAK handle. Its slot
+ * advertises only StandardsKeyUse. The responder context disables SPDM signing for this slot
+ * in both single-key and multi-key connections.
+ *
+ * The TPM backend assigns the IAK its own device-global KeyPairID in multi-key connections.
+ **/
+static bool spdm_provision_tpm_iak_slot(void *spdm_context, bool multi_key_conn_rsp)
+{
+    libspdm_data_parameter_t parameter;
+    libspdm_return_t status;
+    void *data;
+    size_t data_size;
+    uint8_t iak_slot_id;
+    uint8_t key_pair_id;
+    uint8_t data8;
+    uint16_t data16;
+    spdm_version_number_t spdm_version;
+    uint8_t other_params;
+    bool res;
+    bool quote_negotiated;
+
+    iak_slot_id = LIBSPDM_TPM_IAK_SLOT_ID;
+    data = NULL;
+    data_size = 0;
+    res = false;
+    key_pair_id = 0;
+    libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_CONNECTION;
+    spdm_version = 0;
+    data_size = sizeof(spdm_version);
+    libspdm_get_data(spdm_context, LIBSPDM_DATA_SPDM_VERSION, &parameter,
+                     &spdm_version, &data_size);
+    other_params = 0;
+    data_size = sizeof(other_params);
+    libspdm_get_data(spdm_context, LIBSPDM_DATA_OTHER_PARAMS_SUPPORT, &parameter,
+                     &other_params, &data_size);
+    /* Quote + IAK DIGESTS delivery needs multi-key CertInfo/KeyUsage. Ordinary connections
+     * keep signed measurements without an IAK slot (DSP0274 DIGESTS slot bitmap rules). */
+    quote_negotiated = (m_use_slot_id != 0xFF) && multi_key_conn_rsp &&
+                       libspdm_tpm_quote_opaque_format_supported(spdm_version, other_params);
+    if (quote_negotiated) {
+        key_pair_id = libspdm_tpm_get_key_pair_id_by_slot(
+            false, 0, 0, iak_slot_id);
+        if ((m_use_asym_algo != 0) && (key_pair_id != 0)) {
+            /* the TPM backend maps the IAK slot to the IAK certificate chain */
+            res = libspdm_read_responder_public_certificate_chain_per_slot(
+                iak_slot_id, m_use_hash_algo, m_use_asym_algo, &data, &data_size, NULL, NULL);
+            if (!res) {
+                EMU_INFO("Slot %d: IAK certificate chain not loaded, not provisioned\n",
+                         iak_slot_id);
+            }
+        } else {
+            EMU_ERR("Slot %d: no matching TPM IAK key pair\n", iak_slot_id);
+        }
+    }
+
+    libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
+    parameter.additional_data[0] = iak_slot_id;
+    status = spdm_replace_tpm_cert_chain(spdm_context, &parameter,
+                                         res ? data : NULL, res ? data_size : 0);
+    if (LIBSPDM_STATUS_IS_ERROR(status)) {
+        free(data);
+        return false;
+    }
+
+    /* Recompute Quote enablement on every negotiation from the current IAK slot state.
+     * A prior failure cleared the flag; a later successful provision must turn it back on. */
+    libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
+    data8 = (res &&
+             (libspdm_tpm_responder_auth_key_count(m_use_hash_algo, m_use_asym_algo) >= 2)) ?
+            1 : 0;
+    libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_TPM_QUOTE_SUPPORT,
+                     &parameter, &data8, sizeof(data8));
+    if (!res) {
+        return false;
+    }
+
+    parameter.additional_data[0] = iak_slot_id;
+    data8 = key_pair_id;
+    libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_KEY_PAIR_ID, &parameter,
+                     &data8, sizeof(data8));
+    data8 = SPDM_CERTIFICATE_INFO_CERT_MODEL_GENERIC_CERT;
+    libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_CERT_INFO, &parameter,
+                     &data8, sizeof(data8));
+    data16 = SPDM_KEY_USAGE_BIT_MASK_STANDARDS_KEY_USE;
+    libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_KEY_USAGE_BIT_MASK, &parameter,
+                     &data16, sizeof(data16));
+    EMU_INFO("Slot %d: TPM IAK certificate chain provisioned (quote evidence only)\n",
+             iak_slot_id);
+    return true;
+}
+#endif /* SPDM_EMU_USE_TPM_DEVICE */
+
 /**
  * Notify the connection state to an SPDM context register.
  *
@@ -441,6 +669,37 @@ void spdm_server_connection_state_callback(
     uint8_t req_slot_mask;
     static const uint8_t populated_slot_id[] = { 0, 1, 4 };
     const size_t populated_slot_count = LIBSPDM_ARRAY_SIZE(populated_slot_id);
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+    const uint8_t *responder_slot_id = m_tpm_responder_slots;
+    const size_t responder_slot_count = LIBSPDM_ARRAY_SIZE(m_tpm_responder_slots);
+    bool tpm_multi_key_ready = false;
+    uint8_t tpm_cert_slot_mask = 0;
+#elif LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP && \
+    LIBSPDM_ENABLE_CAPABILITY_SET_KEY_PAIR_INFO_CAP
+    const uint8_t *responder_slot_id = populated_slot_id;
+    const size_t responder_slot_count = populated_slot_count;
+#endif
+
+#if LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP && \
+    LIBSPDM_ENABLE_CAPABILITY_SET_KEY_PAIR_INFO_CAP
+    if ((connection_state == LIBSPDM_CONNECTION_STATE_AFTER_VERSION) ||
+        (connection_state == LIBSPDM_CONNECTION_STATE_NEGOTIATED)) {
+        /* A slot is removed from its key pair only for the connection whose provisioning
+         * left the slot empty, so give each back first, in the reverse order (two slots
+         * may share a key pair), unless SET_KEY_PAIR_INFO has changed that key pair since. */
+        for (slot_index = responder_slot_count; slot_index > 0; slot_index--) {
+            if ((m_slot_removed_key_pair_id[slot_index - 1] != 0) &&
+                spdm_server_read_assoc_cert_slot_mask(
+                    spdm_context, m_slot_removed_key_pair_id[slot_index - 1], &data8) &&
+                (data8 == m_slot_removed_assoc_cert_slot_mask[slot_index - 1])) {
+                spdm_server_write_assoc_cert_slot_mask(
+                    spdm_context, m_slot_removed_key_pair_id[slot_index - 1],
+                    (uint8_t)(data8 | (1 << responder_slot_id[slot_index - 1])));
+            }
+            m_slot_removed_key_pair_id[slot_index - 1] = 0;
+        }
+    }
+#endif
 
     switch (connection_state) {
     case LIBSPDM_CONNECTION_STATE_NOT_STARTED:
@@ -478,24 +737,6 @@ void spdm_server_connection_state_callback(
         }
 
         /* Provision new content*/
-
-#if LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP && \
-    LIBSPDM_ENABLE_CAPABILITY_SET_KEY_PAIR_INFO_CAP
-        /* A slot is removed from its key pair only for the connection whose provisioning
-         * left the slot empty, so give each back first, in the reverse order (two slots
-         * may share a key pair), unless SET_KEY_PAIR_INFO has changed that key pair since. */
-        for (slot_index = populated_slot_count; slot_index > 0; slot_index--) {
-            if ((m_slot_removed_key_pair_id[slot_index - 1] != 0) &&
-                spdm_server_read_assoc_cert_slot_mask(
-                    spdm_context, m_slot_removed_key_pair_id[slot_index - 1], &data8) &&
-                (data8 == m_slot_removed_assoc_cert_slot_mask[slot_index - 1])) {
-                spdm_server_write_assoc_cert_slot_mask(
-                    spdm_context, m_slot_removed_key_pair_id[slot_index - 1],
-                    (uint8_t)(data8 | (1 << populated_slot_id[slot_index - 1])));
-            }
-            m_slot_removed_key_pair_id[slot_index - 1] = 0;
-        }
-#endif
 
         libspdm_zero_mem(&parameter, sizeof(parameter));
         parameter.location = LIBSPDM_DATA_LOCATION_CONNECTION;
@@ -573,15 +814,20 @@ void spdm_server_connection_state_callback(
             }
         } else {
             size_t multi_key_data_size;
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+            void *slot_data[SPDM_MAX_SLOT_COUNT] = {0};
+            size_t slot_data_size[SPDM_MAX_SLOT_COUNT] = {0};
+            bool optional_tpm_slot_loaded = false;
+#endif
 
-            /* slot 4 (the distinct-key example) is provisioned only in a multi-key
-             * connection, so its chain is read only in one. */
             libspdm_zero_mem(&parameter, sizeof(parameter));
             parameter.location = LIBSPDM_DATA_LOCATION_CONNECTION;
             multi_key_data_size = sizeof(multi_key_conn_rsp);
             multi_key_conn_rsp = false;
             libspdm_get_data(spdm_context, LIBSPDM_DATA_MULTI_KEY_CONN_RSP, &parameter,
                              &multi_key_conn_rsp, &multi_key_data_size);
+            res = false;
+            res1 = false;
             res4 = false;
 
             if (m_use_asym_algo != 0) {
@@ -599,6 +845,21 @@ void spdm_server_connection_state_callback(
                         NULL, NULL);
                 }
 
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+                /* Slot 0 was loaded above. The configured IAK has its own provisioning path. */
+                for (slot_index = 1; slot_index < responder_slot_count; slot_index++) {
+                    uint8_t slot = responder_slot_id[slot_index];
+
+                    if (slot == LIBSPDM_TPM_IAK_SLOT_ID) {
+                        continue;
+                    }
+                    if (libspdm_read_responder_public_certificate_chain_per_slot(
+                            slot, m_use_hash_algo, m_use_asym_algo,
+                            &slot_data[slot_index], &slot_data_size[slot_index], NULL, NULL)) {
+                        optional_tpm_slot_loaded = true;
+                    }
+                }
+#else
                 res1 = libspdm_read_responder_public_certificate_chain_per_slot(
                     1,
                     m_use_hash_algo,
@@ -615,7 +876,9 @@ void spdm_server_connection_state_callback(
                         &data4, &data4_size,
                         NULL, NULL);
                 }
+#endif
             }
+#if !defined(SPDM_EMU_USE_TPM_DEVICE)
             if (m_use_pqc_asym_algo != 0) {
                 if ((data32 & SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_ALIAS_CERT_CAP) == 0) {
                     res = libspdm_read_pqc_responder_public_certificate_chain(
@@ -648,25 +911,35 @@ void spdm_server_connection_state_callback(
                         NULL, NULL);
                 }
             }
+#endif /* !SPDM_EMU_USE_TPM_DEVICE */
             if ((m_use_asym_algo != 0) || (m_use_pqc_asym_algo != 0)) {
+                bool require_tpm_multi_key = false;
+                bool optional_slot_loaded = res1 || res4;
+
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+                require_tpm_multi_key = multi_key_conn_rsp;
+                optional_slot_loaded |= optional_tpm_slot_loaded;
+#endif
                 /* Slot 0 is the default slot and must hold a chain whenever CERT_CAP is
-                 * set (DSP0274), so without one the responder stops. The other slots are
-                 * optional: each is provisioned from its own chain, so a chain that does
-                 * not load leaves only its own slot empty. */
+                 * set (DSP0274). Each optional slot is provisioned from its own chain. */
                 if (!res) {
-                    if ((data32 & SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CERT_CAP) != 0) {
+                    if (((data32 & SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CERT_CAP) != 0) &&
+                        !require_tpm_multi_key) {
                         EMU_ERR("Slot 0: certificate chain not loaded; CERT_CAP requires one\n");
                         exit(1);
                     }
                     EMU_INFO("Slot 0: certificate chain not loaded, not provisioned\n");
                 }
+#if !defined(SPDM_EMU_USE_TPM_DEVICE)
                 if (!res1) {
                     EMU_INFO("Slot 1: certificate chain not loaded, not provisioned\n");
                 }
                 if (multi_key_conn_rsp && !res4) {
                     EMU_INFO("Slot 4: certificate chain not loaded, not provisioned\n");
                 }
-                if (res || res1 || res4) {
+#endif
+                if (res || optional_slot_loaded || require_tpm_multi_key) {
+#if !defined(SPDM_EMU_USE_TPM_DEVICE)
                     /* Populate a NON-CONTIGUOUS set of slots. Slots 0 and 1 share the negotiated
                      * algorithm's (single) leaf key. Slot 4 carries a DIFFERENT leaf key (data4) to
                      * demonstrate multiple keys; it is provisioned ONLY in a multi-key connection.
@@ -680,19 +953,71 @@ void spdm_server_connection_state_callback(
                      * KeyPairID is the REAL device-global id of the negotiated algorithm's key pair:
                      * slots 0/1 use that algorithm's primary key pair, slot 4 its secondary
                      * (resolved by libspdm_get_key_pair_id_by_slot). */
-                    void *slot_data[3];
-                    size_t slot_data_size[3];
+                    void *slot_data[SPDM_MAX_SLOT_COUNT] = {0};
+                    size_t slot_data_size[SPDM_MAX_SLOT_COUNT] = {0};
+#endif
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+                    const uint8_t *slot_ids = responder_slot_id;
+                    const size_t slot_count = responder_slot_count;
+                    uint8_t tpm_key_ids[LIBSPDM_ARRAY_SIZE(m_tpm_responder_slots)] = {0};
 
-                    /* slot 4 (the distinct-key example) is provisioned only when this
-                     * connection is multi-key; otherwise its cert chain data is empty,
-                     * so a long-lived responder never carries slot 4 over from an
-                     * earlier multi-key connection into a later non-multi-key one. */
+                    slot_data[0] = res ? data : NULL;
+                    slot_data_size[0] = res ? data_size : 0;
+
+                    if (m_use_asym_algo != 0) {
+                        for (slot_index = 0; slot_index < slot_count; slot_index++) {
+                            if (slot_data[slot_index] == NULL) {
+                                continue;
+                            }
+                            tpm_key_ids[slot_index] =
+                                libspdm_tpm_get_certified_responder_key_pair_id(
+                                    slot_ids[slot_index], m_use_hash_algo, m_use_asym_algo,
+                                    slot_data[slot_index], slot_data_size[slot_index]);
+                            if ((tpm_key_ids[slot_index] == 0) ||
+                                (!multi_key_conn_rsp &&
+                                 (tpm_key_ids[slot_index] != tpm_key_ids[0]))) {
+                                free(slot_data[slot_index]);
+                                slot_data[slot_index] = NULL;
+                                slot_data_size[slot_index] = 0;
+                                tpm_key_ids[slot_index] = 0;
+                            } else {
+                                tpm_cert_slot_mask |= (uint8_t)(1u << slot_ids[slot_index]);
+                            }
+                        }
+                    }
+                    for (slot_index = 1; slot_index < slot_count; slot_index++) {
+                        if ((tpm_key_ids[slot_index] != 0) &&
+                            (tpm_key_ids[slot_index] != tpm_key_ids[0])) {
+                            tpm_multi_key_ready = true;
+                            break;
+                        }
+                    }
+
+                    if ((multi_key_conn_rsp && !tpm_multi_key_ready) ||
+                        (((data32 & SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_CERT_CAP) != 0) &&
+                         (slot_data[0] == NULL))) {
+                        libspdm_response_state_t response_state = LIBSPDM_RESPONSE_STATE_NEED_RESYNC;
+
+                        for (slot_index = 0; slot_index < slot_count; slot_index++) {
+                            free(slot_data[slot_index]);
+                        }
+                        EMU_ERR("TPM certificates unavailable for the negotiated SPDM connection\n");
+                        libspdm_set_data(spdm_context, LIBSPDM_DATA_RESPONSE_STATE, &parameter,
+                                         &response_state, sizeof(response_state));
+                        return;
+                    }
+#else
+                    const uint8_t *slot_ids = populated_slot_id;
+                    const size_t slot_count = populated_slot_count;
+
+                    /* Clear slot 4 when transitioning to an ordinary connection. */
                     slot_data[0] = res ? data : NULL;
                     slot_data[1] = res1 ? data1 : NULL;
                     slot_data[2] = (multi_key_conn_rsp && res4) ? data4 : NULL;
                     slot_data_size[0] = res ? data_size : 0;
                     slot_data_size[1] = res1 ? data1_size : 0;
                     slot_data_size[2] = (multi_key_conn_rsp && res4) ? data4_size : 0;
+#endif
 
 #if LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP && \
     LIBSPDM_ENABLE_CAPABILITY_SET_KEY_PAIR_INFO_CAP
@@ -700,21 +1025,28 @@ void spdm_server_connection_state_callback(
                      * associates it with, as SET_KEY_PAIR_INFO does, so that KEY_PAIR_INFO
                      * reports the slots DIGESTS does. Slot 4 is provisioned only in a
                      * multi-key connection, so only there is an empty slot 4 removed. */
-                    for (slot_index = 0; slot_index < populated_slot_count; slot_index++) {
+                    for (slot_index = 0; slot_index < slot_count; slot_index++) {
                         uint8_t assoc_cert_slot_mask;
 
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
                         if ((slot_data[slot_index] != NULL) ||
-                            ((populated_slot_id[slot_index] == 4) && !multi_key_conn_rsp)) {
+                            (slot_ids[slot_index] == LIBSPDM_TPM_IAK_SLOT_ID)) {
                             continue;
                         }
+#else
+                        if ((slot_data[slot_index] != NULL) ||
+                            ((slot_ids[slot_index] == 4) && !multi_key_conn_rsp)) {
+                            continue;
+                        }
+#endif
                         data8 = libspdm_get_key_pair_id_by_slot(
-                            m_use_asym_algo, m_use_pqc_asym_algo, populated_slot_id[slot_index]);
+                            m_use_asym_algo, m_use_pqc_asym_algo, slot_ids[slot_index]);
                         if ((data8 == 0) ||
                             !spdm_server_read_assoc_cert_slot_mask(spdm_context, data8,
                                                                    &assoc_cert_slot_mask)) {
                             continue;
                         }
-                        assoc_cert_slot_mask &= (uint8_t)~(1 << populated_slot_id[slot_index]);
+                        assoc_cert_slot_mask &= (uint8_t)~(1 << slot_ids[slot_index]);
                         if (spdm_server_write_assoc_cert_slot_mask(spdm_context, data8,
                                                                    assoc_cert_slot_mask)) {
                             m_slot_removed_key_pair_id[slot_index] = data8;
@@ -727,25 +1059,51 @@ void spdm_server_connection_state_callback(
                     libspdm_zero_mem(&parameter, sizeof(parameter));
                     parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
 
-                    for (slot_index = 0; slot_index < populated_slot_count;
+                    for (slot_index = 0; slot_index < slot_count;
                          slot_index++) {
-                        parameter.additional_data[0] = populated_slot_id[slot_index];
+                        parameter.additional_data[0] = slot_ids[slot_index];
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+                        if (slot_ids[slot_index] == LIBSPDM_TPM_IAK_SLOT_ID) {
+                            continue;
+                        }
+                        status = spdm_replace_tpm_cert_chain(spdm_context, &parameter,
+                                                             slot_data[slot_index],
+                                                             slot_data_size[slot_index]);
+                        if (LIBSPDM_STATUS_IS_ERROR(status)) {
+                            libspdm_response_state_t response_state =
+                                LIBSPDM_RESPONSE_STATE_NEED_RESYNC;
+
+                            EMU_ERR("Slot %d: failed to provision TPM certificate chain\n",
+                                    slot_ids[slot_index]);
+                            for (; slot_index < slot_count; slot_index++) {
+                                free(slot_data[slot_index]);
+                            }
+                            libspdm_set_data(spdm_context, LIBSPDM_DATA_RESPONSE_STATE, &parameter,
+                                             &response_state, sizeof(response_state));
+                            return;
+                        }
+                        /* Empty slots are cleared above; do not publish KeyPairID metadata. */
+                        if (slot_data[slot_index] == NULL) {
+                            continue;
+                        }
+                        data8 = tpm_key_ids[slot_index];
+#else
                         libspdm_set_data(spdm_context,
                                          LIBSPDM_DATA_LOCAL_PUBLIC_CERT_CHAIN,
                                          &parameter, slot_data[slot_index],
                                          slot_data_size[slot_index]);
-                        /* real, algorithm-matched, contiguous KeyPairID for this slot. */
 #if LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
                         data8 = libspdm_get_key_pair_id_by_slot(
-                            m_use_asym_algo, m_use_pqc_asym_algo, populated_slot_id[slot_index]);
+                            m_use_asym_algo, m_use_pqc_asym_algo, slot_ids[slot_index]);
 #else
                         data8 = (uint8_t)(slot_index + 1);
+#endif
 #endif
                         libspdm_set_data(spdm_context,
                                          LIBSPDM_DATA_LOCAL_KEY_PAIR_ID,
                                          &parameter, &data8, sizeof(data8));
                         /* With ALIAS_CERT_CAP, slot 0 holds the AliasCert chain. */
-                        if ((populated_slot_id[slot_index] == 0) &&
+                        if ((slot_ids[slot_index] == 0) &&
                             ((data32 & SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_ALIAS_CERT_CAP) != 0)) {
                             data8 = SPDM_CERTIFICATE_INFO_CERT_MODEL_ALIAS_CERT;
                         } else {
@@ -762,7 +1120,6 @@ void spdm_server_connection_state_callback(
                                          LIBSPDM_DATA_LOCAL_KEY_USAGE_BIT_MASK,
                                          &parameter, &data16, sizeof(data16));
                     }
-                    /* do not free it*/
                 }
             }
         }
@@ -985,13 +1342,21 @@ void spdm_server_connection_state_callback(
 
         libspdm_zero_mem(&parameter, sizeof(parameter));
         parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
-        /* Slots 0 and 1 are always populated. Slot 4 (the distinct-key multi-key example, a
-         * non-contiguous SlotID; slots 2 and 3 stay empty) is only present in a multi-key
-         * connection. */
+        /* Slot 4 is available only in multi-key mode. */
         data8 = (1 << 0) | (1 << 1);
         if (multi_key_conn_rsp) {
             data8 |= (1 << 4);
         }
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+        if ((m_use_slot_id != 0xFF) && (m_use_asym_algo != 0)) {
+            data8 = tpm_cert_slot_mask;
+        }
+        /* IAK DIGESTS need negotiated multi-key; Quote also needs ≥2 certified auth keys. */
+        if (spdm_provision_tpm_iak_slot(spdm_context,
+                                        multi_key_conn_rsp && tpm_multi_key_ready)) {
+            data8 |= (1 << LIBSPDM_TPM_IAK_SLOT_ID);
+        }
+#endif
         libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_SUPPORTED_SLOT_MASK, &parameter,
                          &data8, sizeof(data8));
 
