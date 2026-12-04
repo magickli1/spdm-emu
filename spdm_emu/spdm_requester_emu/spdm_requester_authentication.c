@@ -38,6 +38,11 @@ spdm_authentication(void *context, uint8_t *slot_mask,
 {
     libspdm_return_t status;
     size_t cert_chain_buffer_size;
+    libspdm_data_parameter_t parameter;
+    size_t data_size;
+    bool multi_key;
+    spdm_key_usage_bit_mask_t key_usage;
+    spdm_certificate_info_t cert_info;
     uint8_t index;
     uint8_t requester_context[SPDM_REQ_CONTEXT_SIZE] = {
         0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
@@ -48,10 +53,43 @@ spdm_authentication(void *context, uint8_t *slot_mask,
         if (LIBSPDM_STATUS_IS_ERROR(status)) {
             return status;
         }
+        libspdm_zero_mem(&parameter, sizeof(parameter));
+        parameter.location = LIBSPDM_DATA_LOCATION_CONNECTION;
+        data_size = sizeof(multi_key);
+        status = libspdm_get_data(context, LIBSPDM_DATA_MULTI_KEY_CONN_RSP, &parameter,
+                                  &multi_key, &data_size);
+        if (LIBSPDM_STATUS_IS_ERROR(status)) {
+            return status;
+        }
+        m_other_slot_id = 0;
         for (index = 1; index < SPDM_MAX_SLOT_COUNT; index++) {
-            if ((*slot_mask & (1 << index)) != 0) {
-                m_other_slot_id = index;
+            if ((*slot_mask & (1u << index)) == 0) {
+                continue;
             }
+            if (multi_key) {
+                /* The alternate slot supplies a certificate for a second KEY_EXCHANGE. */
+                parameter.additional_data[0] = index;
+                data_size = sizeof(key_usage);
+                status = libspdm_get_data(context, LIBSPDM_DATA_PEER_KEY_USAGE_BIT_MASK,
+                                          &parameter, &key_usage, &data_size);
+                if (LIBSPDM_STATUS_IS_ERROR(status)) {
+                    return status;
+                }
+                if ((key_usage & SPDM_KEY_USAGE_BIT_MASK_KEY_EX_USE) == 0) {
+                    continue;
+                }
+                data_size = sizeof(cert_info);
+                status = libspdm_get_data(context, LIBSPDM_DATA_PEER_CERT_INFO,
+                                          &parameter, &cert_info, &data_size);
+                if (LIBSPDM_STATUS_IS_ERROR(status)) {
+                    return status;
+                }
+                if ((cert_info & SPDM_CERTIFICATE_INFO_CERT_MODEL_MASK) ==
+                    SPDM_CERTIFICATE_INFO_CERT_MODEL_NONE) {
+                    continue;
+                }
+            }
+            m_other_slot_id = index;
         }
     }
 

@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y tpm2-openssl tpm2-tools \
-            swtpm swtpm-tools libtss2-dev libglib2.0-dev
+            swtpm swtpm-tools libtss2-dev libglib2.0-dev xxd
 
       - name: Setup software TPM keys
         run: |
@@ -37,12 +37,16 @@ jobs:
 
       - name: Build
         run: |
+          # Default CMake keeps one shared IDevID across slots 0/1/4 (no MULTI_KEY/Quote).
+          # CI maps the second same-algorithm identity key to slot 4 so SPDM 1.3 Quote cases work.
           cmake -B build \
             -DTOOLCHAIN=GCC \
             -DCRYPTO=openssl \
             -DARCH=x64 -DTARGET=Debug \
             -DLIBSPDM_TPM_SUPPORT=1 \
-            -DDEVICE=tpm
+            -DDEVICE=tpm \
+            -DLIBSPDM_TPM_RESPONDER_HANDLES="0x81020000;0x81020000;0x81020002" \
+            -DLIBSPDM_TPM_RESPONDER_CERTCHAINS="0x01C90200;0x01C90200;0x01C90210"
 
           cmake --build build -j`nproc`
 
@@ -50,8 +54,98 @@ jobs:
         run: |
           cd build/bin
 
-          ./spdm_responder_emu --hash SHA_256 --asym ECDSA_P256 --req_asym ECDSA_P256 &
+          options=(--hash SHA_256 --asym ECDSA_P256 --req_asym ECDSA_P256
+                   --other_param OPAQUE_FMT_1)
+          ./spdm_responder_emu "${options[@]}" &
+          responder_pid=$!
+          trap 'kill "$responder_pid" 2>/dev/null || true' EXIT
           sleep 5s
-          ./spdm_requester_emu --hash SHA_256 --asym ECDSA_P256 --req_asym ECDSA_P256 > requester.log
+          kill -0 "$responder_pid"
+          set +e
+          ./spdm_requester_emu "${options[@]}" > requester.log
+          req_status=$?
+          set -e
+          if [ "$req_status" -ne 0 ] ||
+             ! grep -Fq 'connect success!' requester.log; then
+              cat requester.log
+              exit 1
+          fi
+          # Ordinary connection (no MULTI_KEY_CONN): Quote path must stay quiet.
+          if grep -Fq 'TPM Quote verification' requester.log; then
+              cat requester.log
+              exit 1
+          fi
 
-          sleep 10s
+      - name: Verify signed PCR measurements on SPDM 1.1
+        working-directory: build/bin
+        run: |
+          options=(--ver 1.1 --port 2324 --hash SHA_256 --meas_hash SHA_256
+                   --asym ECDSA_P256 --req_asym ECDSA_P256 --other_param OPAQUE_FMT_1
+                   --exe_conn DIGEST,CERT,CHAL,MEAS --exe_session APP --meas_op ALL)
+          ./spdm_responder_emu "${options[@]}" &
+          responder_pid=$!
+          trap 'kill "$responder_pid" 2>/dev/null || true' EXIT
+          sleep 5s
+          kill -0 "$responder_pid"
+          timeout 30 ./spdm_requester_emu "${options[@]}" > requester-spdm11.log
+          if ! grep -Fq 'provisioned_slot_mask - 0x03' requester-spdm11.log ||
+             ! grep -Fq 'verify_measurement_signature - PASS' requester-spdm11.log ||
+             grep -Fq 'TPM Quote verification' requester-spdm11.log; then
+              cat requester-spdm11.log
+              exit 1
+          fi
+
+      - name: Verify signed PCR measurements on SPDM 1.2 ordinary connection
+        working-directory: build/bin
+        run: |
+          options=(--ver 1.2 --port 2325 --hash SHA_256 --meas_hash SHA_256
+                   --asym ECDSA_P256 --req_asym ECDSA_P256 --other_param OPAQUE_FMT_1
+                   --exe_conn DIGEST,CERT,CHAL,MEAS --exe_session APP --meas_op ALL)
+          ./spdm_responder_emu "${options[@]}" &
+          responder_pid=$!
+          trap 'kill "$responder_pid" 2>/dev/null || true' EXIT
+          sleep 5s
+          kill -0 "$responder_pid"
+          timeout 60 ./spdm_requester_emu "${options[@]}" > requester-spdm12.log
+          if ! grep -Fq 'verify_measurement_signature - PASS' requester-spdm12.log ||
+             grep -Fq 'TPM Quote verification' requester-spdm12.log; then
+              cat requester-spdm12.log
+              exit 1
+          fi
+
+      - name: Verify TPM Quote on SPDM 1.3 multi-key connection
+        working-directory: build/bin
+        run: |
+          options=(--ver 1.3 --port 2326 --hash SHA_256 --meas_hash SHA_256
+                   --asym ECDSA_P256 --req_asym ECDSA_P256
+                   --other_param OPAQUE_FMT_1,MULTI_KEY_CONN
+                   --exe_conn DIGEST,CERT,CHAL,MEAS --exe_session APP --meas_op ALL)
+          ./spdm_responder_emu "${options[@]}" &
+          responder_pid=$!
+          trap 'kill "$responder_pid" 2>/dev/null || true' EXIT
+          sleep 5s
+          kill -0 "$responder_pid"
+          timeout 60 ./spdm_requester_emu "${options[@]}" > requester-spdm13.log
+          if ! grep -Fq 'verify_measurement_signature - PASS' requester-spdm13.log ||
+             ! grep -Fq 'TPM Quote verification passed' requester-spdm13.log; then
+              cat requester-spdm13.log
+              exit 1
+          fi
+
+      - name: Verify one Quote per PCR without explicit DIGEST on SPDM 1.3
+        working-directory: build/bin
+        run: |
+          options=(--ver 1.3 --port 2327 --hash SHA_256 --meas_hash SHA_256
+                   --asym ECDSA_P256 --req_asym ECDSA_P256
+                   --other_param OPAQUE_FMT_1,MULTI_KEY_CONN
+                   --exe_conn CERT,CHAL,MEAS --exe_session APP --meas_op ONE_BY_ONE)
+          ./spdm_responder_emu "${options[@]}" &
+          responder_pid=$!
+          trap 'kill "$responder_pid" 2>/dev/null || true' EXIT
+          sleep 5s
+          kill -0 "$responder_pid"
+          timeout 60 ./spdm_requester_emu "${options[@]}" > requester-spdm13-one.log
+          if [ "$(grep -Fc 'TPM Quote verification passed' requester-spdm13-one.log)" -ne 15 ]; then
+              cat requester-spdm13-one.log
+              exit 1
+          fi

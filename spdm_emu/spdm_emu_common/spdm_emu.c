@@ -11,6 +11,7 @@
 #endif
 
 #include "spdm_emu.h"
+#include "tpm_quote_verify.h"
 
 #ifndef _WIN32
 #include <ifaddrs.h>
@@ -29,6 +30,10 @@ uint32_t m_exe_mode = EXE_MODE_SHUTDOWN;
 uint32_t m_serve_mode = SERVE_MODE_ONESHOT;
 
 bool m_verbose = false;
+
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+spdm_tpm_cn_serial_policy_t m_spdm_tpm_cn_serial_policy;
+#endif
 
 uint32_t m_exe_connection = (0 |
                              /* EXE_CONNECTION_VERSION_ONLY |*/
@@ -123,6 +128,9 @@ void print_usage(const char *name)
     printf("   [--slot_id <0~7|0xFF>]\n");
     printf("   [--req_slot_id <0~7|0xFF>]\n");
     printf("   [--cert_buf <bytes>]\n");
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+    printf("   [--tpm_cn_serial <issuing-ca.der> <IDevID-CN-prefix> <IAK-CN-prefix>]\n");
+#endif
     printf("   [--cert_block_len <bytes>]\n");
     printf("   [--save_state <NegotiateStateFileName>]\n");
     printf("   [--load_state <NegotiateStateFileName>]\n");
@@ -1728,6 +1736,30 @@ void process_args(char *program_name, int argc, char *argv[])
             }
         }
 
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+        if (strcmp(argv[0], "--tpm_cn_serial") == 0) {
+            void *issuer;
+            size_t issuer_size;
+
+            if ((argc < 4) || (m_spdm_tpm_cn_serial_policy.issuer != NULL) ||
+                !libspdm_read_input_file(argv[1], &issuer, &issuer_size)) {
+                printf("invalid --tpm_cn_serial; expected a DER issuer and two CN prefixes\n");
+                exit(1);
+            }
+            if ((issuer_size == 0) || (issuer_size > SPDM_MAX_CERTIFICATE_CHAIN_SIZE)) {
+                free(issuer);
+                printf("invalid --tpm_cn_serial issuer size\n");
+                exit(1);
+            }
+            m_spdm_tpm_cn_serial_policy.issuer = issuer;
+            m_spdm_tpm_cn_serial_policy.issuer_size = issuer_size;
+            m_spdm_tpm_cn_serial_policy.idevid_prefix = argv[2];
+            m_spdm_tpm_cn_serial_policy.iak_prefix = argv[3];
+            argc -= 4;
+            argv += 4;
+            continue;
+        }
+#endif
         if (strcmp(argv[0], "--cert_buf") == 0) {
             if (argc >= 2) {
                 char *end;

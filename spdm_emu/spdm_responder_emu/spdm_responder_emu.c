@@ -20,6 +20,7 @@ extern void *m_scratch_buffer;
 extern void *m_pci_doe_context;
 
 void *spdm_server_init(void);
+void spdm_server_deinit(void);
 libspdm_return_t pci_doe_init_responder ();
 
 bool m_send_key_update = false;
@@ -368,9 +369,7 @@ int main(int argc, char *argv[])
             return 1;
         }
 #endif /*LIBSPDM_FIPS_MODE*/
-        libspdm_deinit_context(m_spdm_context);
-        free(m_spdm_context);
-        free(m_scratch_buffer);
+        spdm_server_deinit();
     }
 
     EMU_INFO("SPDM Responder server stopped\n");
