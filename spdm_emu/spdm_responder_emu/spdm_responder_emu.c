@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_responder_emu.h"
+#include "tpm_quote_verify.h"
 
 #include <signal.h>
 
@@ -20,6 +21,7 @@ extern void *m_scratch_buffer;
 extern void *m_pci_doe_context;
 
 void *spdm_server_init(void);
+void spdm_server_deinit(void);
 libspdm_return_t pci_doe_init_responder ();
 
 bool m_send_key_update = false;
@@ -325,6 +327,12 @@ int main(int argc, char *argv[])
     srand((unsigned int)time(NULL));
 
     process_args("spdm_responder_emu", argc, argv);
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+    if (m_spdm_tpm_require_quote || (m_spdm_tpm_cn_serial_policy.issuer != NULL)) {
+        printf("--tpm_require_quote and --tpm_cn_serial apply to the Requester; "
+               "the Responder ignores them\n");
+    }
+#endif
 
 #ifdef SIGPIPE
     if (m_serve_mode == SERVE_MODE_PERSIST) {
@@ -368,9 +376,7 @@ int main(int argc, char *argv[])
             return 1;
         }
 #endif /*LIBSPDM_FIPS_MODE*/
-        libspdm_deinit_context(m_spdm_context);
-        free(m_spdm_context);
-        free(m_scratch_buffer);
+        spdm_server_deinit();
     }
 
     EMU_INFO("SPDM Responder server stopped\n");
