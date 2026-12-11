@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_requester_emu.h"
+#include "tpm_quote_verify.h"
 
 #if (LIBSPDM_ENABLE_CAPABILITY_KEY_EX_CAP || LIBSPDM_ENABLE_CAPABILITY_PSK_CAP)
 
@@ -75,6 +76,9 @@ libspdm_return_t get_digest_cert_in_session(const uint32_t *session_id)
         if (LIBSPDM_STATUS_IS_ERROR(status)) {
             return status;
         }
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+        spdm_tpm_quote_note_digests(spdm_context);
+#endif
     }
     if ((m_exe_session & EXE_SESSION_CERT) != 0) {
         if (m_use_slot_id != 0xFF) {

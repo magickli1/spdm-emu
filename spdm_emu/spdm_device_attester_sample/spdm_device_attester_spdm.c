@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_device_attester_sample.h"
+#include "tpm_quote_verify.h"
 
 void *m_spdm_context;
 void *m_scratch_buffer;
@@ -94,6 +95,54 @@ libspdm_return_t pci_doe_send_receive_data(const void *pci_doe_context,
     }
     return LIBSPDM_STATUS_SUCCESS;
 }
+
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+/* TPM Quote verification checks the IDevID and IAK certificate chains against a provisioned
+ * Responder root CA, as the Requester does. Without one, Quotes fail verification. */
+static bool spdm_attester_provision_responder_root(void *spdm_context)
+{
+    libspdm_data_parameter_t parameter;
+    uint32_t hash_algo;
+    uint32_t asym_algo;
+    size_t data_size;
+    void *chain;
+    size_t chain_size;
+    void *hash;
+    size_t hash_size;
+    const uint8_t *root_cert;
+    size_t root_cert_size;
+
+    libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_CONNECTION;
+    hash_algo = 0;
+    data_size = sizeof(hash_algo);
+    libspdm_get_data(spdm_context, LIBSPDM_DATA_BASE_HASH_ALGO, &parameter, &hash_algo,
+                     &data_size);
+    asym_algo = 0;
+    data_size = sizeof(asym_algo);
+    libspdm_get_data(spdm_context, LIBSPDM_DATA_BASE_ASYM_ALGO, &parameter, &asym_algo,
+                     &data_size);
+    if ((asym_algo == 0) ||
+        !libspdm_read_responder_root_public_certificate(hash_algo, asym_algo, &chain,
+                                                        &chain_size, &hash, &hash_size)) {
+        return false;
+    }
+    if (!libspdm_x509_get_cert_from_cert_chain(
+            (uint8_t *)chain + sizeof(spdm_cert_chain_t) + hash_size,
+            chain_size - sizeof(spdm_cert_chain_t) - hash_size, 0, &root_cert,
+            &root_cert_size)) {
+        free(chain);
+        return false;
+    }
+    libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
+    /* libspdm keeps a reference to root_cert, so chain is not freed. */
+    return !LIBSPDM_STATUS_IS_ERROR(libspdm_set_data(spdm_context,
+                                                     LIBSPDM_DATA_PEER_PUBLIC_ROOT_CERT,
+                                                     &parameter, (void *)root_cert,
+                                                     root_cert_size));
+}
+#endif
 
 void *spdm_client_init(void)
 {
@@ -230,6 +279,9 @@ void *spdm_client_init(void)
     libspdm_set_data(spdm_context, LIBSPDM_DATA_MEL_SPEC, &parameter,
                      &data8, sizeof(data8));
 
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+    spdm_tpm_quote_reset_peer_identity();
+#endif
     status = libspdm_init_connection(spdm_context, false);
     if (LIBSPDM_STATUS_IS_ERROR(status)) {
         printf("libspdm_init_connection - 0x%x\n", (uint32_t)status);
@@ -237,6 +289,11 @@ void *spdm_client_init(void)
         m_spdm_context = NULL;
         return NULL;
     }
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+    if (!spdm_attester_provision_responder_root(spdm_context)) {
+        printf("Responder root CA not provisioned; TPM Quotes cannot be verified\n");
+    }
+#endif
 
     return m_spdm_context;
 }
