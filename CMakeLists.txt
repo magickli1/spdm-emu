@@ -170,6 +170,41 @@ if (LIBSPDM_TPM_SUPPORT)
     endif ()
     message(STATUS "crypt_ext tpm supported enabled")
     add_definitions(-DLIBSPDM_TPM_SUPPORT=1)
+    if (DEVICE STREQUAL "tpm")
+        add_definitions(-DSPDM_EMU_USE_TPM_DEVICE=1)
+    endif ()
+    # Match the TCG DevID key and certificate indices provisioned by script/setup-tpm.sh.
+    # Slot 0 holds the only authentication certificate (IDevID); the IAK uses slot 5.
+    set(LIBSPDM_TPM_RESPONDER_HANDLES "0x81020000" CACHE STRING
+        "Semicolon-separated list of TPM Responder Handle Strings")
+    set(LIBSPDM_TPM_RESPONDER_CERTCHAINS "0x01C90200" CACHE STRING
+        "Semicolon-separated list of TPM Responder Certificate Chain NV Indices")
+    # One IAK slot value for the libspdm TPM backend (keys.h), the responder and the requester.
+    set(LIBSPDM_TPM_IAK_SLOT_ID "5" CACHE STRING "SPDM slot ID of the TPM IAK certificate chain")
+    # Also checked by the libspdm TPM device library; repeat here for requester-only builds.
+    # Slot 0 is the default signing slot and uint8_t slot masks only hold slots 0..7.
+    if(NOT LIBSPDM_TPM_IAK_SLOT_ID MATCHES "^[1-7]$")
+        message(FATAL_ERROR
+            "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} is invalid. Valid IAK slot IDs are 1..7")
+    endif()
+    if(DEFINED LIBSPDM_TPM_RESPONDER_SLOT_IDS AND
+       ";${LIBSPDM_TPM_RESPONDER_SLOT_IDS};" MATCHES ";${LIBSPDM_TPM_IAK_SLOT_ID};")
+        message(FATAL_ERROR
+            "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} must not be an SPDM signing slot "
+            "(LIBSPDM_TPM_RESPONDER_SLOT_IDS)")
+    endif()
+    add_definitions(-DLIBSPDM_TPM_IAK_SLOT_ID=${LIBSPDM_TPM_IAK_SLOT_ID})
+    # Slot 0 holds the only authentication certificate; the TPM Responder rejects other slots.
+    if(DEVICE STREQUAL "tpm")
+        list(LENGTH LIBSPDM_TPM_RESPONDER_HANDLES _SPDM_EMU_TPM_RESPONDER_SLOT_COUNT)
+        if(NOT _SPDM_EMU_TPM_RESPONDER_SLOT_COUNT EQUAL 1 OR
+           (DEFINED LIBSPDM_TPM_RESPONDER_SLOT_IDS AND
+            NOT LIBSPDM_TPM_RESPONDER_SLOT_IDS STREQUAL "0"))
+            message(FATAL_ERROR
+                "The TPM Responder authenticates with slot 0 only: configure one "
+                "LIBSPDM_TPM_RESPONDER_HANDLES entry and LIBSPDM_TPM_RESPONDER_SLOT_IDS=\"0\"")
+        endif()
+    endif()
 endif()
 
 if(ENABLE_BINARY_BUILD STREQUAL "1")

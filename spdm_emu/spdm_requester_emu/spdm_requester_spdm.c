@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_requester_emu.h"
+#include "tpm_quote_verify.h"
 
 /* Internal libspdm API (declared in internal/libspdm_requester_lib.h, which cannot be
  * included here without conflicting definitions); used by the SUPPORTED_ALGO probe to
@@ -393,6 +394,11 @@ void *spdm_client_init(void)
     libspdm_set_data(spdm_context, LIBSPDM_DATA_KEM_ALG, &parameter,
                      &data32, sizeof(data32));
 
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+    /* Drop Quote identity cache on every connection entry, including SUPPORTED_ALGO
+     * and state-restore paths that previously skipped the reset. */
+    spdm_tpm_quote_reset_peer_identity();
+#endif
     if ((m_exe_connection & EXE_CONNECTION_SUPPORTED_ALGO) != 0) {
         /* Retrieve and print the Responder's SupportedAlgorithms block (GET_VERSION +
          * GET_CAPABILITIES with Param1[0] set), then complete the same VERSION/CAPABILITIES/
@@ -764,7 +770,11 @@ void *spdm_client_init(void)
                                  &parameter, slot_data[slot_index],
                                  slot_data_size[slot_index]);
                 /* real, algorithm-matched, contiguous KeyPairID for this slot. */
-#if LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+                data8 = libspdm_tpm_get_key_pair_id_by_slot(
+                    true, m_use_req_asym_algo, m_use_req_pqc_asym_algo,
+                    populated_slot_id[slot_index]);
+#elif LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
                 data8 = libspdm_get_key_pair_id_by_slot(
                     m_use_req_asym_algo, m_use_req_pqc_asym_algo,
                     populated_slot_id[slot_index]);

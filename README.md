@@ -30,6 +30,7 @@ TPM-backed SPDM flows require additional dependencies.
 - swtpm (for software TPM emulation)
 - tpm2-tools
 - OpenSSL with TPM provider support
+- xxd
 
 ## Build
 
@@ -113,7 +114,7 @@ A helper script is provided to initialize a software TPM:
 
 ```
 cd build/bin
-../../scripts/setup-tpm.sh --cleanup --start-swtpm
+../../script/setup-tpm.sh --cleanup --start-swtpm
 ```
 
 Please refer to [spdm_emu](https://github.com/DMTF/spdm-emu/blob/main/doc/tpm.md) for detail.
