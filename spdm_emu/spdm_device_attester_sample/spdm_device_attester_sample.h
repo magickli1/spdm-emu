@@ -31,6 +31,9 @@ libspdm_return_t spdm_send_receive_get_measurement(void *spdm_context,
                                                    uint8_t *measurement_record,
                                                    uint32_t *measurement_record_length);
 
-void spdm_device_evidence_collection (void *spdm_context);
+libspdm_return_t spdm_device_evidence_collection (void *spdm_context);
+
+/* Remove the evidence files of an earlier run. False if one exists and cannot be removed. */
+bool spdm_device_evidence_clear (void);
 
 #endif

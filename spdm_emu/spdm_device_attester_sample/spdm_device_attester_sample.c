@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_device_attester_sample.h"
+#include "tpm_quote_verify.h"
 
 uint8_t m_receive_buffer[LIBSPDM_MAX_SENDER_RECEIVER_BUFFER_SIZE];
 
@@ -22,6 +23,10 @@ bool communicate_platform_data(SOCKET socket, uint32_t command,
                                uint32_t *response,
                                size_t *bytes_to_receive,
                                uint8_t *receive_buffer);
+
+/* Set only when evidence collection completes, so that any other outcome (no connection,
+ * transport or SPDM setup failure, collection error) gives a failing process exit status. */
+static bool m_evidence_collected;
 
 bool platform_client_routine(uint16_t port_number)
 {
@@ -66,7 +71,15 @@ bool platform_client_routine(uint16_t port_number)
 
     m_spdm_context = spdm_client_init ();
     if (m_spdm_context != NULL) {
-        spdm_device_evidence_collection (m_spdm_context);
+        status = spdm_device_evidence_collection (m_spdm_context);
+        m_evidence_collected = !LIBSPDM_STATUS_IS_ERROR(status);
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+        if (m_evidence_collected && m_spdm_tpm_require_quote &&
+            !spdm_tpm_quote_requirement_met()) {
+            printf("--tpm_require_quote: no verified TPM Quote covers LIBSPDM_TPM_PCRS\n");
+            m_evidence_collected = false;
+        }
+#endif
         free(m_spdm_context);
     }
 
@@ -96,9 +109,14 @@ int main(int argc, char *argv[])
 
     /* Use custom port if provided, otherwise default to 2323 */
     const uint16_t port = (m_custom_port != 0) ? m_custom_port : DEFAULT_SPDM_PLATFORM_PORT;
+    /* Evidence of an earlier run must never pass for this run's. */
+    if (!spdm_device_evidence_clear()) {
+        close_pcap_packet_file();
+        return 1;
+    }
     platform_client_routine(port);
     printf("Client stopped\n");
 
     close_pcap_packet_file();
-    return 0;
+    return m_evidence_collected ? 0 : 1;
 }
