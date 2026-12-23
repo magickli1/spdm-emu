@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_emu.h"
+#include <stddef.h>
 
 char *m_load_state_file_name;
 char *m_save_state_file_name;
@@ -183,6 +184,8 @@ libspdm_return_t spdm_load_negotiated_state(void *spdm_context,
                                             bool is_requester)
 {
     bool ret;
+    bool multi_key;
+    libspdm_return_t status;
     void *file_data;
     size_t file_size;
     spdm_negotiated_state_struct_t negotiated_state;
@@ -201,16 +204,31 @@ libspdm_return_t spdm_load_negotiated_state(void *spdm_context,
         return LIBSPDM_STATUS_UNSUPPORTED_CAP;
     }
 
-    if (file_size != sizeof(negotiated_state)) {
+    if ((file_size != sizeof(negotiated_state)) &&
+        (file_size != offsetof(spdm_negotiated_state_struct_t, multi_key_conn_req))) {
         printf("LoadState fail - size mismatch\n");
         free(file_data);
         return LIBSPDM_STATUS_UNSUPPORTED_CAP;
     }
 
-    libspdm_copy_mem(&negotiated_state, file_size, file_data, file_size);
+    libspdm_zero_mem(&negotiated_state, sizeof(negotiated_state));
+    libspdm_copy_mem(&negotiated_state, sizeof(negotiated_state), file_data, file_size);
     free(file_data);
 
-    if (negotiated_state.version != SPDM_NEGOTIATED_STATE_STRUCT_VERSION) {
+    if (file_size != sizeof(negotiated_state)) {
+        /* Version 1 did not record the two independently negotiated multi-key modes. */
+        if ((negotiated_state.version != 1) ||
+            ((negotiated_state.spdm_version >= SPDM_MESSAGE_VERSION_13) &&
+             (((negotiated_state.requester_cap_flags &
+                SPDM_GET_CAPABILITIES_REQUEST_FLAGS_MULTI_KEY_CAP) != 0) ||
+              ((negotiated_state.responder_cap_flags &
+                SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_MULTI_KEY_CAP) != 0)))) {
+            printf("LoadState fail - renegotiate and save the multi-key state\n");
+            return LIBSPDM_STATUS_UNSUPPORTED_CAP;
+        }
+    } else if ((negotiated_state.version != SPDM_NEGOTIATED_STATE_STRUCT_VERSION) ||
+               (negotiated_state.multi_key_conn_req > 1) ||
+               (negotiated_state.multi_key_conn_rsp > 1)) {
         printf("LoadState fail - version mismatch\n");
         return LIBSPDM_STATUS_UNSUPPORTED_CAP;
     }
@@ -243,10 +261,13 @@ libspdm_return_t spdm_load_negotiated_state(void *spdm_context,
     /* Set connection info*/
 
     libspdm_zero_mem(&parameter, sizeof(parameter));
+    parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
+    status = libspdm_set_data(spdm_context, LIBSPDM_DATA_IS_REQUESTER, &parameter,
+                              &is_requester, sizeof(is_requester));
+    if (LIBSPDM_STATUS_IS_ERROR(status)) {
+        return status;
+    }
     parameter.location = LIBSPDM_DATA_LOCATION_CONNECTION;
-
-    libspdm_set_data(spdm_context, LIBSPDM_DATA_IS_REQUESTER, &parameter,
-                     &is_requester, sizeof(is_requester));
 
     spdm_version = m_use_version << SPDM_VERSION_NUMBER_SHIFT_BIT;
     libspdm_set_data(spdm_context, LIBSPDM_DATA_SPDM_VERSION, &parameter,
@@ -293,6 +314,18 @@ libspdm_return_t spdm_load_negotiated_state(void *spdm_context,
             libspdm_set_data(spdm_context, LIBSPDM_DATA_OTHER_PARAMS_SUPPORT, &parameter,
                              &data8, sizeof(data8));
             if (m_use_version >= SPDM_MESSAGE_VERSION_13) {
+                multi_key = negotiated_state.multi_key_conn_req != 0;
+                status = libspdm_set_data(spdm_context, LIBSPDM_DATA_MULTI_KEY_CONN_REQ,
+                                          &parameter, &multi_key, sizeof(multi_key));
+                if (LIBSPDM_STATUS_IS_ERROR(status)) {
+                    return status;
+                }
+                multi_key = negotiated_state.multi_key_conn_rsp != 0;
+                status = libspdm_set_data(spdm_context, LIBSPDM_DATA_MULTI_KEY_CONN_RSP,
+                                          &parameter, &multi_key, sizeof(multi_key));
+                if (LIBSPDM_STATUS_IS_ERROR(status)) {
+                    return status;
+                }
                 data8 = m_support_mel_spec;
                 libspdm_set_data(spdm_context, LIBSPDM_DATA_MEL_SPEC, &parameter,
                                  &data8, sizeof(data8));
@@ -332,6 +365,8 @@ libspdm_return_t spdm_save_negotiated_state(void *spdm_context,
                                             bool is_requester)
 {
     bool ret;
+    bool multi_key;
+    libspdm_return_t status;
     spdm_negotiated_state_struct_t negotiated_state;
     size_t data_size;
     libspdm_data_parameter_t parameter;
@@ -469,6 +504,22 @@ libspdm_return_t spdm_save_negotiated_state(void *spdm_context,
     libspdm_get_data(spdm_context, LIBSPDM_DATA_OTHER_PARAMS_SUPPORT, &parameter, &data8,
                      &data_size);
     negotiated_state.other_params_support = data8;
+    if (negotiated_state.spdm_version >= SPDM_MESSAGE_VERSION_13) {
+        data_size = sizeof(multi_key);
+        status = libspdm_get_data(spdm_context, LIBSPDM_DATA_MULTI_KEY_CONN_REQ, &parameter,
+                                  &multi_key, &data_size);
+        if (LIBSPDM_STATUS_IS_ERROR(status)) {
+            return status;
+        }
+        negotiated_state.multi_key_conn_req = multi_key;
+        data_size = sizeof(multi_key);
+        status = libspdm_get_data(spdm_context, LIBSPDM_DATA_MULTI_KEY_CONN_RSP, &parameter,
+                                  &multi_key, &data_size);
+        if (LIBSPDM_STATUS_IS_ERROR(status)) {
+            return status;
+        }
+        negotiated_state.multi_key_conn_rsp = multi_key;
+    }
 
     ret = libspdm_write_output_file(m_save_state_file_name, &negotiated_state,
                                     sizeof(negotiated_state));

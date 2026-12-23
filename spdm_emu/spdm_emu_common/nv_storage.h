@@ -10,7 +10,7 @@
 #include "hal/base.h"
 #include "industry_standard/spdm.h"
 
-#define SPDM_NEGOTIATED_STATE_STRUCT_VERSION 1
+#define SPDM_NEGOTIATED_STATE_STRUCT_VERSION 2
 
 #pragma pack(1)
 typedef struct {
@@ -32,6 +32,8 @@ typedef struct {
     uint16_t key_schedule;
     size_t vca_buffer_size;
     uint8_t vca_buffer[LIBSPDM_MAX_MESSAGE_VCA_BUFFER_SIZE];
+    uint8_t multi_key_conn_req;
+    uint8_t multi_key_conn_rsp;
 } spdm_negotiated_state_struct_t;
 #pragma pack()
 

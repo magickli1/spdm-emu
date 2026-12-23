@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_requester_emu.h"
+#include "tpm_quote_verify.h"
 
 #include <signal.h>
 
@@ -276,6 +277,18 @@ bool platform_client_routine(uint16_t port_number)
     }
     /* Do test - end*/
 
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+    if (spdm_tpm_quote_rejected()) {
+        EMU_ERR("TPM Quote or IAK certificate verification failed\n");
+        goto done;
+    }
+    /* Measurements may have been skipped (no MEAS_CAP, no certificate step): the strict policy
+     * still needs a verified Quote over every reported PCR. */
+    if (m_spdm_tpm_require_quote && !spdm_tpm_quote_requirement_met()) {
+        EMU_ERR("--tpm_require_quote: no verified TPM Quote covers LIBSPDM_TPM_PCRS\n");
+        goto done;
+    }
+#endif
     result = true;
 done:
     response_size = 0;

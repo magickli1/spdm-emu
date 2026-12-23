@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_requester_emu.h"
+#include "tpm_quote_verify.h"
 
 #if (LIBSPDM_ENABLE_CAPABILITY_KEY_EX_CAP || LIBSPDM_ENABLE_CAPABILITY_PSK_CAP)
 
@@ -75,6 +76,9 @@ libspdm_return_t get_digest_cert_in_session(const uint32_t *session_id)
         if (LIBSPDM_STATUS_IS_ERROR(status)) {
             return status;
         }
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+        spdm_tpm_quote_note_digests(spdm_context);
+#endif
     }
     if ((m_exe_session & EXE_SESSION_CERT) != 0) {
         if (m_use_slot_id != 0xFF) {
@@ -98,6 +102,17 @@ libspdm_return_t get_digest_cert_in_session(const uint32_t *session_id)
     }
 
     return status;
+}
+
+static libspdm_return_t stop_session(void *spdm_context, uint32_t session_id)
+{
+    libspdm_return_t stop_status;
+
+    stop_status = libspdm_stop_session(spdm_context, session_id, m_end_session_attributes);
+    if (LIBSPDM_STATUS_IS_ERROR(stop_status)) {
+        EMU_ERR("libspdm_stop_session - %x\n", (uint32_t)stop_status);
+    }
+    return stop_status;
 }
 
 libspdm_return_t do_session_via_spdm(bool use_psk)
@@ -193,6 +208,12 @@ libspdm_return_t do_session_via_spdm(bool use_psk)
         if (LIBSPDM_STATUS_IS_ERROR(status)) {
             EMU_ERR("do_measurement_via_spdm - %x\n",
                    (uint32_t)status);
+#if LIBSPDM_TPM_SUPPORT
+            if ((m_exe_session & EXE_SESSION_NO_END) == 0) {
+                stop_session(spdm_context, session_id);
+            }
+            return status;
+#endif
         }
     }
 #endif /*LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP*/
@@ -258,14 +279,8 @@ libspdm_return_t do_session_via_spdm(bool use_psk)
     }
 
     if ((m_exe_session & EXE_SESSION_NO_END) == 0) {
-        status = libspdm_stop_session(spdm_context, session_id,
-                                      m_end_session_attributes);
-        if (LIBSPDM_STATUS_IS_ERROR(status)) {
-            EMU_ERR("libspdm_stop_session - %x\n", (uint32_t)status);
-            return status;
-        }
+        return stop_session(spdm_context, session_id);
     }
-
     return status;
 }
 

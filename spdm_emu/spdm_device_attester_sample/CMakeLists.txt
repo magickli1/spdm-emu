@@ -20,12 +20,20 @@ set(src_spdm_device_attester_sample
     spdm_device_attester_collection.c
     spdm_device_attester_measurement.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/spdm_emu.c
+    ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/spdm_measurement.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/command.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/key.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/nv_storage.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/pcap.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/support.c
 )
+
+# TPM2_Quote evidence verification (MEASUREMENTS.OpaqueData).
+if (LIBSPDM_TPM_SUPPORT)
+    list(APPEND src_spdm_device_attester_sample
+        ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/tpm_quote_verify.c
+    )
+endif()
 
 if (USE_SYSTEM_LIBSPDM)
   add_executable(spdm_device_attester_sample ${src_spdm_device_attester_sample})

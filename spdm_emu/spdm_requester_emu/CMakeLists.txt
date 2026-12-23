@@ -26,12 +26,20 @@ set(src_spdm_requester_emu
     spdm_requester_tcp.c
     spdm_requester_emu.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/spdm_emu.c
+    ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/spdm_measurement.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/command.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/key.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/nv_storage.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/pcap.c
     ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/support.c
 )
+
+# TPM2_Quote evidence verification (MEASUREMENTS.OpaqueData).
+if (LIBSPDM_TPM_SUPPORT)
+    list(APPEND src_spdm_requester_emu
+        ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/tpm_quote_verify.c
+    )
+endif()
 
 # Linux kernel AF_MCTP socket transport is Linux-specific; only build it there.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -109,6 +117,13 @@ else (USE_SYSTEM_LIBSPDM)
   else()
       add_executable(spdm_requester_emu ${src_spdm_requester_emu})
       target_link_libraries(spdm_requester_emu ${spdm_requester_emu_LIBRARY})
+  endif()
+
+  if (LIBSPDM_TPM_SUPPORT AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TOOLCHAIN STREQUAL "GCC")
+      add_executable(test_tpm_quote_policy EXCLUDE_FROM_ALL
+          test_tpm_quote_policy.c
+          ${PROJECT_SOURCE_DIR}/spdm_emu/spdm_emu_common/support.c)
+      target_link_libraries(test_tpm_quote_policy ${spdm_requester_emu_LIBRARY})
   endif()
 
   # Windows DLL path fix for OpenSSL shared library

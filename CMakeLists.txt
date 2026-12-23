@@ -45,6 +45,13 @@ if (USE_SYSTEM_LIBSPDM)
   # The installed libspdm exports its configuration
   # macros (-DLIBSPDM_*) through pkg-config.
   add_definitions(${LIBSPDM_CFLAGS_OTHER})
+  # TPM support changes the libspdm API, so follow the installed libspdm.
+  if("${LIBSPDM_CFLAGS_OTHER}" MATCHES "-DLIBSPDM_TPM_SUPPORT=1")
+    set(LIBSPDM_TPM_SUPPORT ON)
+    message(STATUS "Installed libspdm has TPM support: LIBSPDM_TPM_SUPPORT=ON")
+  elseif(LIBSPDM_TPM_SUPPORT)
+    message(FATAL_ERROR "LIBSPDM_TPM_SUPPORT=ON, but the installed libspdm was built without TPM support")
+  endif()
   list(APPEND LIBSPDM_LIBRARIES spdm_device_secret_lib_${DEVICE})
 else (USE_SYSTEM_LIBSPDM)
   set(LIBSPDM_DIR "${PROJECT_SOURCE_DIR}/libspdm")
@@ -170,6 +177,72 @@ if (LIBSPDM_TPM_SUPPORT)
     endif ()
     message(STATUS "crypt_ext tpm supported enabled")
     add_definitions(-DLIBSPDM_TPM_SUPPORT=1)
+    if (DEVICE STREQUAL "tpm")
+        add_definitions(-DSPDM_EMU_USE_TPM_DEVICE=1)
+    endif ()
+    # An installed TPM device library fixes its IAK slot, which pkg-config passes on; otherwise
+    # (bundled libspdm, or an installed sample device library) it is configured here.
+    if(USE_SYSTEM_LIBSPDM AND "${LIBSPDM_CFLAGS_OTHER}" MATCHES "-DLIBSPDM_TPM_IAK_SLOT_ID=([^ ;]+)")
+        # Save the match before the next MATCHES resets CMAKE_MATCH_1.
+        set(LIBSPDM_TPM_IAK_SLOT_ID ${CMAKE_MATCH_1})
+        if(NOT LIBSPDM_TPM_IAK_SLOT_ID MATCHES "^[1-7]$")
+            message(FATAL_ERROR
+                "The installed libspdm disables the TPM IAK slot (LIBSPDM_TPM_IAK_SLOT_ID "
+                "${LIBSPDM_TPM_IAK_SLOT_ID}); the Quote verifier needs one of 1..7")
+        endif()
+        message(STATUS "Installed libspdm TPM backend: IAK slot ${LIBSPDM_TPM_IAK_SLOT_ID}")
+    elseif(USE_SYSTEM_LIBSPDM AND (DEVICE STREQUAL "tpm"))
+        message(FATAL_ERROR "The installed libspdm exports no IAK slot (LIBSPDM_TPM_IAK_SLOT_ID 1..7)")
+    else()
+        # Match the TCG DevID key and certificate indices provisioned by script/setup-tpm.sh.
+        # Slot 0 holds the only authentication certificate (IDevID); the IAK uses slot 5.
+        set(LIBSPDM_TPM_RESPONDER_HANDLES "0x81020000" CACHE STRING
+            "Semicolon-separated list of TPM Responder Handle Strings")
+        set(LIBSPDM_TPM_RESPONDER_CERTCHAINS "0x01C90200" CACHE STRING
+            "Semicolon-separated list of TPM Responder Certificate Chain NV Indices")
+        # One IAK slot value for the libspdm TPM backend (keys.h), the responder and the requester.
+        set(LIBSPDM_TPM_IAK_SLOT_ID "5" CACHE STRING "SPDM slot ID of the TPM IAK certificate chain")
+        # Also checked by the libspdm TPM device library; repeat here for requester-only builds.
+        # Slot 0 is the default signing slot and uint8_t slot masks only hold slots 0..7.
+        if(NOT LIBSPDM_TPM_IAK_SLOT_ID MATCHES "^[1-7]$")
+            message(FATAL_ERROR
+                "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} is invalid. Valid IAK slot IDs are 1..7")
+        endif()
+        if(DEFINED LIBSPDM_TPM_RESPONDER_SLOT_IDS AND
+           ";${LIBSPDM_TPM_RESPONDER_SLOT_IDS};" MATCHES ";${LIBSPDM_TPM_IAK_SLOT_ID};")
+            message(FATAL_ERROR
+                "LIBSPDM_TPM_IAK_SLOT_ID ${LIBSPDM_TPM_IAK_SLOT_ID} must not be an SPDM signing slot "
+                "(LIBSPDM_TPM_RESPONDER_SLOT_IDS)")
+        endif()
+        add_definitions(-DLIBSPDM_TPM_IAK_SLOT_ID=${LIBSPDM_TPM_IAK_SLOT_ID})
+    endif()
+    # PCRs reported by the TPM Responder and required by --tpm_require_quote, e.g. "0-7;14".
+    # A system libspdm exports the PCR mask it was built with through pkg-config.
+    if(NOT USE_SYSTEM_LIBSPDM)
+        set(LIBSPDM_TPM_PCRS "0-14" CACHE STRING "TPM PCRs reported in MEASUREMENTS and quoted, e.g. 0-7;14")
+        include(${LIBSPDM_DIR}/os_stub/spdm_device_secret_lib_tpm/tpm_pcrs.cmake)
+        libspdm_tpm_pcr_mask("${LIBSPDM_TPM_PCRS}" _SPDM_EMU_TPM_PCR_MASK)
+        message(STATUS "TPM reported PCRs: ${LIBSPDM_TPM_PCRS}")
+        add_definitions(-DLIBSPDM_TPM_PCR_MASK=${_SPDM_EMU_TPM_PCR_MASK})
+    endif()
+    # Slot 0 holds the only authentication certificate; the TPM Responder rejects other slots.
+    # An installed TPM device library exports its Responder slots (doc/tpm.md).
+    if(DEVICE STREQUAL "tpm" AND USE_SYSTEM_LIBSPDM AND
+       NOT "${LIBSPDM_CFLAGS_OTHER}" MATCHES "-DLIBSPDM_TPM_RESPONDER_SUPPORTED_SLOT_MASK=1( |;|$)")
+        message(FATAL_ERROR
+            "The installed libspdm must authenticate with slot 0 only: build it with "
+            "LIBSPDM_TPM_RESPONDER_SLOT_IDS=\"0\" and the handles of script/setup-tpm.sh")
+    endif()
+    if(DEVICE STREQUAL "tpm" AND NOT USE_SYSTEM_LIBSPDM)
+        list(LENGTH LIBSPDM_TPM_RESPONDER_HANDLES _SPDM_EMU_TPM_RESPONDER_SLOT_COUNT)
+        if(NOT _SPDM_EMU_TPM_RESPONDER_SLOT_COUNT EQUAL 1 OR
+           (DEFINED LIBSPDM_TPM_RESPONDER_SLOT_IDS AND
+            NOT LIBSPDM_TPM_RESPONDER_SLOT_IDS STREQUAL "0"))
+            message(FATAL_ERROR
+                "The TPM Responder authenticates with slot 0 only: configure one "
+                "LIBSPDM_TPM_RESPONDER_HANDLES entry and LIBSPDM_TPM_RESPONDER_SLOT_IDS=\"0\"")
+        endif()
+    endif()
 endif()
 
 if(ENABLE_BINARY_BUILD STREQUAL "1")
