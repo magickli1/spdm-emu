@@ -5,6 +5,7 @@
  **/
 
 #include "spdm_requester_emu.h"
+#include "tpm_quote_verify.h"
 
 /* Internal libspdm API (declared in internal/libspdm_requester_lib.h, which cannot be
  * included here without conflicting definitions); used by the SUPPORTED_ALGO probe to
@@ -182,6 +183,9 @@ void *spdm_client_init(void)
     size_t data1_size;
     size_t data4_size;
     bool multi_key_conn_req;
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+    uint8_t slot_mask = 0;
+#endif
     libspdm_data_parameter_t parameter;
     uint8_t data8;
     uint16_t data16;
@@ -393,6 +397,11 @@ void *spdm_client_init(void)
     libspdm_set_data(spdm_context, LIBSPDM_DATA_KEM_ALG, &parameter,
                      &data32, sizeof(data32));
 
+#if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP && LIBSPDM_TPM_SUPPORT
+    /* Drop Quote identity cache on every connection entry, including SUPPORTED_ALGO
+     * and state-restore paths that previously skipped the reset. */
+    spdm_tpm_quote_reset_peer_identity();
+#endif
     if ((m_exe_connection & EXE_CONNECTION_SUPPORTED_ALGO) != 0) {
         /* Retrieve and print the Responder's SupportedAlgorithms block (GET_VERSION +
          * GET_CAPABILITIES with Param1[0] set), then complete the same VERSION/CAPABILITIES/
@@ -704,6 +713,8 @@ void *spdm_client_init(void)
             res = false;
             res1 = false;
             res4 = false;
+            data1 = NULL;
+            data4 = NULL;
             if (m_use_req_asym_algo != 0) {
                 res = libspdm_read_requester_public_certificate_chain_per_slot(
                     0, m_use_hash_algo, m_use_req_asym_algo,
@@ -758,19 +769,36 @@ void *spdm_client_init(void)
                 if (slot_data[slot_index] == NULL) {
                     continue;
                 }
-                parameter.additional_data[0] = populated_slot_id[slot_index];
-                libspdm_set_data(spdm_context,
-                                 LIBSPDM_DATA_LOCAL_PUBLIC_CERT_CHAIN,
-                                 &parameter, slot_data[slot_index],
-                                 slot_data_size[slot_index]);
                 /* real, algorithm-matched, contiguous KeyPairID for this slot. */
-#if LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+                data8 = libspdm_tpm_get_key_pair_id_by_slot(
+                    true, m_use_req_asym_algo, m_use_req_pqc_asym_algo,
+                    populated_slot_id[slot_index]);
+                if (multi_key_conn_req && (data8 == 0)) {
+                    free(slot_data[slot_index]);
+                    if (slot_index == 0) {
+                        EMU_ERR("Requester slot 0 has no matching TPM key pair\n");
+                        free(slot_data[1]);
+                        free(slot_data[2]);
+                        free(m_spdm_context);
+                        m_spdm_context = NULL;
+                        return NULL;
+                    }
+                    continue;
+                }
+                slot_mask |= (uint8_t)(1 << populated_slot_id[slot_index]);
+#elif LIBSPDM_ENABLE_CAPABILITY_GET_KEY_PAIR_INFO_CAP
                 data8 = libspdm_get_key_pair_id_by_slot(
                     m_use_req_asym_algo, m_use_req_pqc_asym_algo,
                     populated_slot_id[slot_index]);
 #else
                 data8 = (uint8_t)(slot_index + 1);
 #endif
+                parameter.additional_data[0] = populated_slot_id[slot_index];
+                libspdm_set_data(spdm_context,
+                                 LIBSPDM_DATA_LOCAL_PUBLIC_CERT_CHAIN,
+                                 &parameter, slot_data[slot_index],
+                                 slot_data_size[slot_index]);
                 libspdm_set_data(spdm_context,
                                  LIBSPDM_DATA_LOCAL_KEY_PAIR_ID,
                                  &parameter, &data8, sizeof(data8));
@@ -792,11 +820,14 @@ void *spdm_client_init(void)
 
     libspdm_zero_mem(&parameter, sizeof(parameter));
     parameter.location = LIBSPDM_DATA_LOCATION_LOCAL;
-    /* Slots 0 and 1 are always populated. Slot 4 only in a multi-key connection. */
+#if defined(SPDM_EMU_USE_TPM_DEVICE)
+    data8 = slot_mask;
+#else
     data8 = (1 << 0) | (1 << 1);
     if (multi_key_conn_req) {
         data8 |= (1 << 4);
     }
+#endif
     libspdm_set_data(spdm_context, LIBSPDM_DATA_LOCAL_SUPPORTED_SLOT_MASK, &parameter,
                      &data8, sizeof(data8));
 

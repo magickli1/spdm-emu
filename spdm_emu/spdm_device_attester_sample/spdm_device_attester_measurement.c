@@ -5,6 +5,8 @@
  **/
 
 #include "spdm_device_attester_sample.h"
+#include "spdm_measurement.h"
+#include "tpm_quote_verify.h"
 
 /**
  * This function executes SPDM measurement and extend to TPM.
@@ -19,6 +21,7 @@ libspdm_return_t spdm_send_receive_get_measurement(void *spdm_context,
                                                    )
 {
     libspdm_return_t status;
+    libspdm_return_t quote_status;
     uint8_t number_of_blocks;
     uint8_t number_of_block;
     uint8_t received_number_of_block;
@@ -27,19 +30,38 @@ libspdm_return_t spdm_send_receive_get_measurement(void *spdm_context,
     uint8_t index;
     uint8_t request_attribute;
     uint32_t measurement_record_offset;
+#if LIBSPDM_TPM_SUPPORT
+    status = spdm_tpm_discover_peer_slots(spdm_context, session_id, slot_id);
+    if (LIBSPDM_STATUS_IS_ERROR(status)) {
+        return status;
+    }
+#endif
 
     /* request all at one time.*/
 
     request_attribute =
         SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE;
-    status = libspdm_get_measurement(
+    status = spdm_emu_get_measurement(
         spdm_context, session_id, request_attribute,
         SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS,
-        slot_id, NULL, &number_of_block,
-        measurement_record_length, measurement_record);
+        slot_id, NULL, &number_of_block, measurement_record_length, measurement_record,
+        &quote_status);
+    if (LIBSPDM_STATUS_IS_ERROR(quote_status)) {
+        return quote_status;
+    }
     if (status == LIBSPDM_STATUS_SUCCESS) {
         return status;
     }
+#if LIBSPDM_TPM_SUPPORT
+    /* The one-by-one fallback signs only its last request, so its PCR blocks would carry no
+     * Quote. Never fall back for a peer that must provide one (--tpm_require_quote, an
+     * advertised IAK slot, or a Quote already verified on this connection). */
+    if (spdm_tpm_quote_required(spdm_context)) {
+        printf("TPM Quote required: signed GET_MEASUREMENTS (ALL) failed - %x\n",
+               (uint32_t)status);
+        return LIBSPDM_STATUS_IS_ERROR(status) ? status : LIBSPDM_STATUS_INVALID_STATE_PEER;
+    }
+#endif
 
     /* use one by one */
     measurement_record_offset = 0;
@@ -47,10 +69,10 @@ libspdm_return_t spdm_send_receive_get_measurement(void *spdm_context,
 
     /* 1. query the total number of measurements available.*/
 
-    status = libspdm_get_measurement(
+    status = spdm_emu_get_measurement(
         spdm_context, session_id, request_attribute,
         SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_TOTAL_NUMBER_OF_MEASUREMENTS,
-        slot_id, NULL, &number_of_blocks, NULL, NULL);
+        slot_id, NULL, &number_of_blocks, NULL, NULL, &quote_status);
     if (LIBSPDM_STATUS_IS_ERROR(status)) {
         return status;
     }
@@ -71,10 +93,15 @@ libspdm_return_t spdm_send_receive_get_measurement(void *spdm_context,
                                 SPDM_GET_MEASUREMENTS_REQUEST_ATTRIBUTES_GENERATE_SIGNATURE;
         }
         one_measurement_record_length = sizeof(one_measurement_record);
-        status = libspdm_get_measurement(
+        status = spdm_emu_get_measurement(
             spdm_context, session_id, request_attribute,
             index, slot_id, NULL, &number_of_block,
-            &one_measurement_record_length, one_measurement_record);
+            &one_measurement_record_length, one_measurement_record, &quote_status);
+        /* Quote failures are also returned in status; check quote_status first so
+         * a continue on GET_MEASUREMENTS errors cannot skip them. */
+        if (LIBSPDM_STATUS_IS_ERROR(quote_status)) {
+            return quote_status;
+        }
         if (LIBSPDM_STATUS_IS_ERROR(status)) {
             continue;
         }

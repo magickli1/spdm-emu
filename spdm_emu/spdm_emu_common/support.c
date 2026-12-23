@@ -107,7 +107,10 @@ bool libspdm_write_output_file(const char *file_name, const void *file_data,
         }
     }
 
-    fclose(fp_out);
+    if (fclose(fp_out) != 0) {
+        printf("Close output file error %s\n", file_name);
+        return false;
+    }
 
     return true;
 }

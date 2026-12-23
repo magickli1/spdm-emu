@@ -30,6 +30,7 @@ TPM-backed SPDM flows require additional dependencies.
 - swtpm (for software TPM emulation)
 - tpm2-tools
 - OpenSSL with TPM provider support
+- xxd
 
 ## Build
 

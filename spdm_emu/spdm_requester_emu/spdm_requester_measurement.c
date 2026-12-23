@@ -5,6 +5,8 @@
  **/
 
 #include "spdm_requester_emu.h"
+#include "spdm_measurement.h"
+#include "tpm_quote_verify.h"
 
 #if LIBSPDM_ENABLE_CAPABILITY_MEAS_CAP
 
@@ -31,6 +33,7 @@ static libspdm_return_t send_receive_get_measurement(void *spdm_context,
                                                      uint32_t measurement_record_size)
 {
     libspdm_return_t status;
+    libspdm_return_t quote_status;
     uint8_t number_of_blocks;
     uint8_t number_of_block;
     uint8_t received_number_of_block;
@@ -58,6 +61,28 @@ static libspdm_return_t send_receive_get_measurement(void *spdm_context,
     } else {
         need_sig = true;
     }
+
+#if LIBSPDM_TPM_SUPPORT
+    /* --tpm_require_quote is met only by one signed ALL request whose Quote covers the reported
+     * PCRs (LIBSPDM_TPM_PCRS). */
+    if (m_spdm_tpm_require_quote) {
+        if (!need_sig) {
+            EMU_ERR("--tpm_require_quote needs a Responder that signs measurements\n");
+            return LIBSPDM_STATUS_UNSUPPORTED_CAP;
+        }
+        if (m_use_measurement_operation !=
+            SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS) {
+            EMU_ERR("--tpm_require_quote needs --meas_op ALL\n");
+            return LIBSPDM_STATUS_INVALID_PARAMETER;
+        }
+    }
+    if (need_sig) {
+        status = spdm_tpm_discover_peer_slots(spdm_context, session_id, m_use_slot_id & 0xF);
+        if (LIBSPDM_STATUS_IS_ERROR(status)) {
+            return status;
+        }
+    }
+#endif
 
     base_attribute = m_use_measurement_attribute;
     if (!need_sig &&
@@ -91,12 +116,11 @@ static libspdm_return_t send_receive_get_measurement(void *spdm_context,
             request_attribute = base_attribute;
         }
         measurement_record_length = measurement_record_size;
-        status = libspdm_get_measurement_ex2(
+        status = spdm_emu_get_measurement(
             spdm_context, session_id, request_attribute,
             SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_ALL_MEASUREMENTS,
-            m_use_slot_id & 0xF, requester_context, NULL, &number_of_block,
-            &measurement_record_length, measurement_record,
-            NULL, NULL, NULL, NULL, NULL);
+            m_use_slot_id & 0xF, requester_context, &number_of_block,
+            &measurement_record_length, measurement_record, &quote_status);
         if (LIBSPDM_STATUS_IS_ERROR(status)) {
             return status;
         }
@@ -106,11 +130,10 @@ static libspdm_return_t send_receive_get_measurement(void *spdm_context,
         /* 1. query the total number of measurements available.*/
         requester_context[SPDM_REQ_CONTEXT_SIZE - 1] =
             SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_TOTAL_NUMBER_OF_MEASUREMENTS;
-        status = libspdm_get_measurement_ex2(
+        status = spdm_emu_get_measurement(
             spdm_context, session_id, request_attribute,
             SPDM_GET_MEASUREMENTS_REQUEST_MEASUREMENT_OPERATION_TOTAL_NUMBER_OF_MEASUREMENTS,
-            m_use_slot_id & 0xF, requester_context, NULL, &number_of_blocks, NULL, NULL,
-            NULL, NULL, NULL, NULL, NULL);
+            m_use_slot_id & 0xF, requester_context, &number_of_blocks, NULL, NULL, &quote_status);
         if (LIBSPDM_STATUS_IS_ERROR(status)) {
             return status;
         }
@@ -136,12 +159,21 @@ static libspdm_return_t send_receive_get_measurement(void *spdm_context,
                 }
             }
             measurement_record_length = measurement_record_size;
-            status = libspdm_get_measurement_ex2(
+            status = spdm_emu_get_measurement(
                 spdm_context, session_id, request_attribute,
-                index, m_use_slot_id & 0xF, requester_context, NULL, &number_of_block,
-                &measurement_record_length, measurement_record,
-                NULL, NULL, NULL, NULL, NULL);
+                index, m_use_slot_id & 0xF, requester_context, &number_of_block,
+                &measurement_record_length, measurement_record, &quote_status);
+            if (LIBSPDM_STATUS_IS_ERROR(quote_status)) {
+                return quote_status;
+            }
             if (LIBSPDM_STATUS_IS_ERROR(status)) {
+#if LIBSPDM_TPM_SUPPORT
+                /* A missing index returns ERROR_PEER. Never skip a failed signature
+                 * or malformed response while probing a sparse measurement set. */
+                if (status != LIBSPDM_STATUS_ERROR_PEER) {
+                    return status;
+                }
+#endif
                 continue;
             }
             received_number_of_block++;
@@ -180,13 +212,12 @@ static libspdm_return_t send_receive_get_measurement(void *spdm_context,
                     }
                 }
                 measurement_record_length = measurement_record_size;
-                status = libspdm_get_measurement_ex2(
+                status = spdm_emu_get_measurement(
                     spdm_context, session_id, request_attribute,
-                    index, m_use_slot_id & 0xF, requester_context, NULL, &number_of_block,
-                    &measurement_record_length, measurement_record,
-                    NULL, NULL, NULL, NULL, NULL);
+                    index, m_use_slot_id & 0xF, requester_context, &number_of_block,
+                    &measurement_record_length, measurement_record, &quote_status);
                 if (LIBSPDM_STATUS_IS_ERROR(status)) {
-                    return LIBSPDM_STATUS_ERROR_PEER;
+                    return status;
                 }
                 received_number_of_block++;
             }
